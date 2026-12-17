@@ -12,6 +12,7 @@
   <meta property="og:type" content="website">
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&display=swap');
     :root {
@@ -84,8 +85,8 @@
       </div>
 
       <div class="flex items-center gap-2">
-        <span id="roomBadge" class="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-900/80 border border-amber-400/30 text-amber-300">
-          غرفة #STAG-2026
+        <span id="roomBadge" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-900/80 border border-amber-400/30 text-amber-300">
+          جوال واحد
         </span>
         <button id="btnRules" type="button" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-900/70 hover:bg-emerald-800 border border-emerald-500/30 text-emerald-100 transition">
           القواعد
@@ -541,7 +542,21 @@
       lastRoundSummary: null,
       finalSwapWinnerId: null,
       finalSwapOrder: [],
-      finalWinner: null
+      finalWinner: null,
+      // Online Private Room State
+      playMode: 'local', // 'local' | 'online_host' | 'online_guest'
+      roomCode: '',
+      myPlayerId: null,
+      myName: '',
+      connStatus: '',
+      onlineStep: 'lobby', // 'lobby' | 'facts' | 'bags' | 'challenge' | 'trophy' | 'voting' | 'final_swap'
+      onlineFactsSubmitted: {},
+      onlineBagsAcked: {},
+      onlineVotesSubmitted: {},
+      onlineFinalSwapsDone: {},
+      localTrophyChoiceDone: false,
+      localInspectSelectedId: null,
+      localSwapSubmitted: false
     };
 
     // =========================================================================
@@ -693,13 +708,423 @@
       return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
     }
 
+
+    // =========================================================================
+    // Online Private Room Engine (WebRTC PeerJS — Zero Backend Required)
+    // =========================================================================
+    const MP = {
+      peer: null,
+      conns: {}, // peerId -> DataConnection (for host)
+      hostConn: null, // DataConnection (for guest)
+      prefix: 'mds-stag-room-',
+      genCode() {
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        let out = '';
+        for (let i = 0; i < 5; i++) out += chars[Math.floor(Math.random() * chars.length)];
+        return out;
+      },
+      destroy() {
+        try {
+          if (this.hostConn) { this.hostConn.close(); this.hostConn = null; }
+          Object.values(this.conns).forEach(c => { try { c.close(); } catch (e) {} });
+          this.conns = {};
+          if (this.peer) { this.peer.destroy(); this.peer = null; }
+        } catch (e) {}
+      },
+      createRoom(hostName) {
+        this.destroy();
+        if (typeof Peer === 'undefined') {
+          showToast('تعذّر تحميل مكتبة الغرف الخاصة، تأكد من اتصال الإنترنت.');
+          return;
+        }
+        const code = this.genCode();
+        state.playMode = 'online_host';
+        state.roomCode = code;
+        state.myName = (hostName || 'المضيف').trim() || 'المضيف';
+        state.myPlayerId = 1;
+        state.nextPlayerId = 2;
+        state.players = [{ id: 1, name: state.myName, alive: true, role: 'guest', immune: false, facts: null, peerId: 'HOST' }];
+        state.onlineStep = 'lobby';
+        state.connStatus = 'جاري إنشاء الغرفة...';
+        render();
+
+        const peer = new Peer(this.prefix + code);
+        this.peer = peer;
+
+        peer.on('open', () => {
+          state.connStatus = 'الغرفة جاهزة — أرسل الرقم لأصدقائك!';
+          render();
+        });
+
+        peer.on('connection', (conn) => {
+          conn.on('open', () => {
+            this.conns[conn.peer] = conn;
+            this.sendTo(conn, { type: 'WELCOME_REQ' });
+          });
+          conn.on('data', (msg) => this.handleHostMessage(conn, msg));
+          conn.on('close', () => {
+            delete this.conns[conn.peer];
+            if (state.screen === 'setup' && state.onlineStep === 'lobby') {
+              state.players = state.players.filter(p => p.peerId !== conn.peer);
+              this.broadcastState();
+              render();
+            }
+          });
+        });
+
+        peer.on('error', (err) => {
+          if (err && err.type === 'unavailable-id') {
+            this.createRoom(state.myName);
+          } else {
+            state.connStatus = 'حدث خطأ في الاتصال: ' + (err.type || 'شبكة');
+            render();
+          }
+        });
+      },
+      joinRoom(codeInput, guestName) {
+        this.destroy();
+        if (typeof Peer === 'undefined') {
+          showToast('تعذّر تحميل مكتبة الغرف الخاصة، تأكد من اتصال الإنترنت.');
+          return;
+        }
+        const cleanCode = (codeInput || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (cleanCode.length < 4) {
+          showToast('أدخل رقم الغرفة الصحيح!');
+          return;
+        }
+        state.playMode = 'online_guest';
+        state.roomCode = cleanCode;
+        state.myName = (guestName || 'لاعب').trim() || 'لاعب';
+        state.connStatus = 'جاري الاتصال بالغرفة...';
+        render();
+
+        const peer = new Peer();
+        this.peer = peer;
+
+        peer.on('open', () => {
+          const conn = peer.connect(this.prefix + cleanCode, { reliable: true });
+          this.hostConn = conn;
+          conn.on('open', () => {
+            state.connStatus = 'متصل بالغرفة! بانتظار المضيف...';
+            this.sendToHost({ type: 'JOIN', name: state.myName });
+            render();
+          });
+          conn.on('data', (msg) => this.handleGuestMessage(msg));
+          conn.on('close', () => {
+            state.connStatus = 'انقطع الاتصال مع صاحب الغرفة.';
+            showToast('انقطع الاتصال بالغرفة!');
+            render();
+          });
+          conn.on('error', () => {
+            state.connStatus = 'تعذّر الوصول للغرفة، تأكد من الرقم.';
+            render();
+          });
+        });
+
+        peer.on('error', () => {
+          state.connStatus = 'لم يتم العثور على غرفة بهذا الرقم!';
+          showToast('تأكد من رقم الغرفة وحاول مرة ثانية');
+          render();
+        });
+      },
+      sendTo(conn, payload) {
+        try { if (conn && conn.open) conn.send(payload); } catch (e) {}
+      },
+      sendToHost(payload) {
+        this.sendTo(this.hostConn, payload);
+      },
+      buildPublicSnapshot() {
+        return {
+          screen: state.screen,
+          round: state.round,
+          roomCode: state.roomCode,
+          onlineStep: state.onlineStep,
+          players: state.players.map(p => ({
+            id: p.id,
+            name: p.name,
+            alive: p.alive,
+            role: p.role,
+            immune: p.immune,
+            hasFacts: Boolean(p.facts),
+            facts: p.facts
+          })),
+          onlineFactsSubmitted: state.onlineFactsSubmitted,
+          onlineBagsAcked: state.onlineBagsAcked,
+          onlineVotesSubmitted: state.onlineVotesSubmitted,
+          onlineFinalSwapsDone: state.onlineFinalSwapsDone,
+          currentAgenda: state.currentAgenda,
+          roundPower: state.roundPower,
+          roundPenalty: state.roundPenalty,
+          millionaireChangedAgendaOnce: state.millionaireChangedAgendaOnce,
+          pendingRevealVoters: state.pendingRevealVoters,
+          currentClueText: state.currentClueText,
+          currentChallenge: state.currentChallenge,
+          challengeWinners: state.challengeWinners,
+          trophyWinnerId: state.trophyWinnerId,
+          trophyOutcome: state.trophyOutcome,
+          currentSpecialCard: state.currentSpecialCard,
+          inspectedPlayerId: state.inspectedPlayerId,
+          disguiseBagNext: state.disguiseBagNext,
+          doubleClueNextRound: state.doubleClueNextRound,
+          hostNoticeNextRound: state.hostNoticeNextRound,
+          timerSeconds: state.timerSeconds,
+          timerRunning: state.timerRunning,
+          revoteRound: state.revoteRound,
+          revoteCandidates: state.revoteCandidates,
+          agendaSuccess: state.agendaSuccess,
+          activePower: state.activePower,
+          activePenalty: state.activePenalty,
+          powerTargetId: state.powerTargetId,
+          lastRoundSummary: state.lastRoundSummary,
+          finalSwapWinnerId: state.finalSwapWinnerId,
+          finalSwapOrder: state.finalSwapOrder,
+          finalWinner: state.finalWinner
+        };
+      },
+      broadcastState() {
+        if (state.playMode !== 'online_host') return;
+        const snap = this.buildPublicSnapshot();
+        Object.values(this.conns).forEach(conn => {
+          this.sendTo(conn, { type: 'SYNC', state: snap });
+        });
+      },
+      handleHostMessage(conn, msg) {
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'JOIN') {
+          if (state.screen !== 'setup' || state.onlineStep !== 'lobby') {
+            this.sendTo(conn, { type: 'REJECT', reason: 'اللعبة بدأت بالفعل في هذه الغرفة!' });
+            return;
+          }
+          if (state.players.length >= 12) {
+            this.sendTo(conn, { type: 'REJECT', reason: 'الغرفة ممتلئة (12 لاعباً)!' });
+            return;
+          }
+          let existing = state.players.find(p => p.peerId === conn.peer);
+          if (!existing) {
+            const cleanName = (msg.name || 'لاعب').trim().slice(0, 18) || `لاعب ${state.players.length + 1}`;
+            existing = {
+              id: state.nextPlayerId++,
+              name: cleanName,
+              alive: true,
+              role: 'guest',
+              immune: false,
+              facts: null,
+              peerId: conn.peer
+            };
+            state.players.push(existing);
+          }
+          this.sendTo(conn, { type: 'ASSIGN_ID', playerId: existing.id });
+          this.broadcastState();
+          render();
+        } else if (msg.type === 'SUBMIT_FACTS') {
+          const p = state.players.find(x => x.id === msg.playerId);
+          if (p && msg.facts) {
+            p.facts = msg.facts;
+            state.onlineFactsSubmitted[p.id] = true;
+            this.checkAllFactsDone();
+          }
+        } else if (msg.type === 'ACK_BAG') {
+          if (msg.playerId) {
+            state.onlineBagsAcked[msg.playerId] = true;
+            this.checkAllBagsAcked();
+          }
+        } else if (msg.type === 'CHANGE_AGENDA_ONCE') {
+          const mil = getMillionaire();
+          if (mil && mil.id === msg.playerId && !state.millionaireChangedAgendaOnce && state.currentAgenda.id !== 0) {
+            state.millionaireChangedAgendaOnce = true;
+            state.currentAgenda = pickUniqueAgenda();
+            this.broadcastState();
+            render();
+          }
+        } else if (msg.type === 'TROPHY_CHOICE') {
+          if (msg.playerId === state.trophyWinnerId && state.trophyOutcome === 'double_choice') {
+            state.trophyOutcome = msg.choice === 'inspect' ? 'inspect' : 'fact_clue';
+            this.broadcastState();
+            render();
+          }
+        } else if (msg.type === 'TROPHY_INSPECT') {
+          if (msg.playerId === state.trophyWinnerId && msg.targetId) {
+            state.inspectedPlayerId = Number(msg.targetId);
+            this.broadcastState();
+            render();
+          }
+        } else if (msg.type === 'TROPHY_DONE') {
+          if (msg.playerId === state.trophyWinnerId) {
+            state.timerSeconds = state.nextDiscussionSec || 300;
+            state.screen = 'discussion';
+            this.broadcastState();
+            render();
+          }
+        } else if (msg.type === 'SUBMIT_VOTE') {
+          const voter = alivePlayers().find(x => x.id === msg.playerId);
+          if (!voter) return;
+          if (voter.role === 'millionaire' && !state.revoteRound) {
+            if (typeof msg.agendaSuccess === 'boolean') {
+              state.agendaSuccess = msg.agendaSuccess;
+              if (msg.agendaSuccess) {
+                state.activePenalty = null;
+                if (state.noPowerNextRound) {
+                  state.noPowerNextRound = false;
+                  state.activePower = null;
+                } else {
+                  state.activePower = state.roundPower || pickUniquePower();
+                  if (state.activePower.id === 'penalty_shield') state.hasPenaltyShield = true;
+                }
+              } else {
+                state.activePower = null;
+                if (state.hasPenaltyShield) {
+                  state.hasPenaltyShield = false;
+                  state.activePenalty = null;
+                } else {
+                  state.activePenalty = state.roundPenalty || pickUniquePenalty();
+                }
+              }
+            }
+            state.powerTargetId = msg.powerTargetId ? Number(msg.powerTargetId) : null;
+          }
+          state.votes[voter.id] = Number(msg.targetId);
+          state.onlineVotesSubmitted[voter.id] = true;
+          this.checkAllVotesDone();
+        } else if (msg.type === 'SUBMIT_FINAL_SWAP') {
+          const currentId = state.finalSwapOrder[state.turnIdx];
+          if (msg.playerId === currentId) {
+            if (msg.swapA && msg.swapB) {
+              const pA = state.players.find(p => p.id === Number(msg.swapA));
+              const pB = state.players.find(p => p.id === Number(msg.swapB));
+              if (pA && pB) {
+                const tmp = pA.role;
+                pA.role = pB.role;
+                pB.role = tmp;
+              }
+            }
+            state.onlineFinalSwapsDone[currentId] = true;
+            if (state.turnIdx + 1 < state.finalSwapOrder.length) {
+              state.turnIdx++;
+              this.broadcastState();
+              render();
+            } else {
+              state.finalWinner = getMillionaire();
+              state.screen = 'game_over';
+              this.broadcastState();
+              render();
+            }
+          }
+        }
+      },
+      handleGuestMessage(msg) {
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'ASSIGN_ID') {
+          state.myPlayerId = msg.playerId;
+          render();
+        } else if (msg.type === 'REJECT') {
+          showToast(msg.reason || 'تعذّر دخول الغرفة');
+          this.destroy();
+          state.playMode = 'local';
+          state.roomCode = '';
+          render();
+        } else if (msg.type === 'SYNC' && msg.state) {
+          const s = msg.state;
+          const prevScreen = state.screen;
+          const prevStep = state.onlineStep;
+          state.screen = s.screen;
+          state.round = s.round;
+          state.roomCode = s.roomCode;
+          state.onlineStep = s.onlineStep;
+          state.players = s.players;
+          state.onlineFactsSubmitted = s.onlineFactsSubmitted || {};
+          state.onlineBagsAcked = s.onlineBagsAcked || {};
+          state.onlineVotesSubmitted = s.onlineVotesSubmitted || {};
+          state.onlineFinalSwapsDone = s.onlineFinalSwapsDone || {};
+          state.currentAgenda = s.currentAgenda;
+          state.roundPower = s.roundPower;
+          state.roundPenalty = s.roundPenalty;
+          state.millionaireChangedAgendaOnce = s.millionaireChangedAgendaOnce;
+          state.pendingRevealVoters = s.pendingRevealVoters;
+          state.currentClueText = s.currentClueText;
+          state.currentChallenge = s.currentChallenge;
+          state.challengeWinners = s.challengeWinners || [];
+          state.trophyWinnerId = s.trophyWinnerId;
+          state.trophyOutcome = s.trophyOutcome;
+          state.currentSpecialCard = s.currentSpecialCard;
+          state.inspectedPlayerId = s.inspectedPlayerId;
+          state.disguiseBagNext = s.disguiseBagNext;
+          state.doubleClueNextRound = s.doubleClueNextRound;
+          state.hostNoticeNextRound = s.hostNoticeNextRound;
+          state.timerSeconds = s.timerSeconds;
+          state.timerRunning = s.timerRunning;
+          state.revoteRound = s.revoteRound;
+          state.revoteCandidates = s.revoteCandidates || [];
+          state.agendaSuccess = s.agendaSuccess;
+          state.activePower = s.activePower;
+          state.activePenalty = s.activePenalty;
+          state.powerTargetId = s.powerTargetId;
+          state.lastRoundSummary = s.lastRoundSummary;
+          state.finalSwapWinnerId = s.finalSwapWinnerId;
+          state.finalSwapOrder = s.finalSwapOrder || [];
+          state.finalWinner = s.finalWinner;
+
+          if (prevScreen !== state.screen || prevStep !== state.onlineStep) {
+            state.localTrophyChoiceDone = false;
+            state.localInspectSelectedId = null;
+            state.localSwapSubmitted = false;
+          }
+          render();
+        }
+      },
+      checkAllFactsDone() {
+        const allDone = state.players.every(p => state.onlineFactsSubmitted[p.id]);
+        if (allDone && state.players.length >= 4) {
+          assignInitialRoles();
+          state.onlineBagsAcked = {};
+          state.screen = 'reveal_bags';
+        }
+        this.broadcastState();
+        render();
+      },
+      checkAllBagsAcked() {
+        const alive = alivePlayers();
+        const allDone = alive.every(p => state.onlineBagsAcked[p.id]);
+        if (allDone) {
+          state.pendingRevealVoters = null;
+          state.timerSeconds = 300;
+          state.screen = 'pre_challenge_discussion';
+        }
+        this.broadcastState();
+        render();
+      },
+      checkAllVotesDone() {
+        const alive = alivePlayers();
+        const allDone = alive.every(p => state.onlineVotesSubmitted[p.id]);
+        if (allDone) {
+          tallyRoundVotes();
+          this.broadcastState();
+          return;
+        }
+        this.broadcastState();
+        render();
+      }
+    };
+
     // =========================================================================
     // Screen Renderers
     // =========================================================================
     function render() {
       clearTimer();
+      const badge = document.getElementById('roomBadge');
+      if (badge) {
+        if (state.playMode === 'local') {
+          badge.textContent = 'جوال واحد';
+        } else {
+          badge.textContent = `غرفة #${state.roomCode || '----'}`;
+        }
+      }
       document.getElementById('headerSubtitle').textContent =
         state.screen === 'setup' ? 'المضيف الآلي — قصر ستاغ' : `الجولة ${state.round} • الأحياء: ${alivePlayers().length}`;
+
+      if (state.playMode !== 'local') {
+        renderOnlineStage();
+        return;
+      }
 
       if (state.screen === 'setup') renderSetup();
       else if (state.screen === 'facts_entry') renderFactsEntry();
@@ -721,11 +1146,35 @@
         <div class="glass-panel rounded-2xl p-6 fade-in space-y-6">
           <div class="text-center space-y-2">
             <span class="inline-block px-3 py-1 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-300 text-xs font-bold">
-              غرفة اللعب الجماعية (تمرير الجهاز • بدون حكم بشري)
+              بدون حكم بشري • اختر طريقة اللعب
             </span>
             <h2 class="text-2xl sm:text-3xl font-black gold-text">تجهيز غرفة قصر ستاغ</h2>
-            <p class="text-sm text-emerald-100/80">اللعبة ستدير كل شيء سراً: توزيع المليونير، المهام، الأدلة، والتصويت!</p>
+            <p class="text-sm text-emerald-100/80">العبوا على جوال واحد بالتمرير، أو افتح غرفة خاصة برقم ترسله لأصحابك ويدخل كل واحد من جواله!</p>
           </div>
+
+          <!-- Mode Switcher -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div class="p-4 rounded-2xl bg-amber-500/15 border-2 border-amber-400/60 space-y-1">
+              <div class="flex items-center justify-between">
+                <span class="text-sm font-black text-amber-300">1. اللعب على جوال واحد</span>
+                <span class="px-2 py-0.5 rounded-full bg-amber-400 text-emerald-950 text-[10px] font-black">مفعّل</span>
+              </div>
+              <p class="text-xs text-emerald-100/80">تمرير نفس الجوال بين اللاعبين (يعمل حتى بدون إنترنت).</p>
+            </div>
+            <div class="p-4 rounded-2xl bg-emerald-950/80 border border-emerald-400/40 space-y-2.5">
+              <div class="text-sm font-black text-emerald-200">2. غرفة خاصة (كل لاعب بجواله)</div>
+              <div class="flex gap-2">
+                <button id="btnModeCreateRoom" type="button" class="flex-1 py-2 px-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-emerald-950 font-black text-xs transition">
+                  إنشاء غرفة
+                </button>
+                <button id="btnModeJoinRoom" type="button" class="flex-1 py-2 px-2.5 rounded-xl bg-emerald-800 hover:bg-emerald-700 border border-emerald-400/40 text-white font-black text-xs transition">
+                  دخول برقم غرفة
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div id="onlineSetupBox" class="hidden p-4 rounded-2xl bg-black/45 border border-amber-400/40 space-y-3"></div>
 
           <div class="space-y-3">
             <div class="flex items-center justify-between">
@@ -807,6 +1256,44 @@
         state.revealed = false;
         state.screen = 'reveal_bags';
         render();
+      });
+      const onlineBox = document.getElementById('onlineSetupBox');
+      document.getElementById('btnModeCreateRoom').addEventListener('click', () => {
+        Sound.click();
+        onlineBox.classList.remove('hidden');
+        onlineBox.innerHTML = `
+          <div class="text-xs font-bold text-amber-300">إنشاء غرفة خاصة جديدة:</div>
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input id="inpHostName" type="text" maxlength="18" value="${state.players[0]?.name || ''}" placeholder="اكتب اسمك هنا" class="flex-1 px-3.5 py-2.5 rounded-xl bg-emerald-950/90 border border-emerald-500/40 text-sm text-white focus:border-amber-400 focus:outline-none">
+            <button id="btnConfirmCreateRoom" type="button" class="px-5 py-2.5 rounded-xl btn-gold text-sm">افتح الغرفة وأعطني الرقم</button>
+          </div>
+        `;
+        document.getElementById('btnConfirmCreateRoom').addEventListener('click', () => {
+          Sound.reveal();
+          const hName = document.getElementById('inpHostName').value.trim() || 'المضيف';
+          MP.createRoom(hName);
+        });
+      });
+
+      document.getElementById('btnModeJoinRoom').addEventListener('click', () => {
+        Sound.click();
+        onlineBox.classList.remove('hidden');
+        onlineBox.innerHTML = `
+          <div class="text-xs font-bold text-amber-300">الانضمام إلى غرفة خاصة:</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input id="inpGuestName" type="text" maxlength="18" placeholder="اسمك في اللعبة" class="px-3.5 py-2.5 rounded-xl bg-emerald-950/90 border border-emerald-500/40 text-sm text-white focus:border-amber-400 focus:outline-none">
+            <input id="inpJoinCode" type="text" maxlength="8" placeholder="رقم الغرفة (مثال: A7K9P)" class="px-3.5 py-2.5 rounded-xl bg-emerald-950/90 border border-emerald-500/40 text-sm text-white uppercase font-mono tracking-widest focus:border-amber-400 focus:outline-none">
+          </div>
+          <button id="btnConfirmJoinRoom" type="button" class="w-full py-2.5 rounded-xl btn-gold text-sm">دخول الغرفة الآن</button>
+        `;
+        document.getElementById('btnConfirmJoinRoom').addEventListener('click', () => {
+          Sound.reveal();
+          const gName = document.getElementById('inpGuestName').value.trim();
+          const code = document.getElementById('inpJoinCode').value.trim();
+          if (!gName) { showToast('اكتب اسمك أولاً!'); return; }
+          if (!code) { showToast('اكتب رقم الغرفة!'); return; }
+          MP.joinRoom(code, gName);
+        });
       });
     }
 
@@ -2231,6 +2718,864 @@
         if ((state.screen === 'discussion' || state.screen === 'pre_challenge_discussion') && state.timerRunning) Sound.startTension();
       }
     });
+
+
+    // =========================================================================
+    // Online Private Room Stage Renderer (Each player on their own phone)
+    // =========================================================================
+    function renderOnlineStage() {
+      const isHost = state.playMode === 'online_host';
+      const me = state.players.find(p => p.id === state.myPlayerId);
+      const alive = alivePlayers();
+
+      const leaveBar = `
+        <div class="flex items-center justify-between px-4 py-2.5 mb-4 rounded-xl bg-emerald-950/85 border border-amber-400/30 text-xs">
+          <div class="flex items-center gap-2">
+            <span class="px-2.5 py-0.5 rounded-md bg-amber-400 text-emerald-950 font-black font-mono tracking-wider">${state.roomCode}</span>
+            <span class="text-emerald-200 font-bold">${isHost ? 'أنت صاحب الغرفة' : (me ? `اللاعب: ${me.name}` : 'متصل')}</span>
+          </div>
+          <button id="btnLeaveOnlineRoom" type="button" class="text-rose-300 hover:text-rose-200 font-bold">خروج من الغرفة</button>
+        </div>
+      `;
+
+      const bindLeave = () => {
+        const b = document.getElementById('btnLeaveOnlineRoom');
+        if (b) b.addEventListener('click', () => {
+          Sound.click();
+          MP.destroy();
+          state.playMode = 'local';
+          state.roomCode = '';
+          state.myPlayerId = null;
+          state.screen = 'setup';
+          render();
+        });
+      };
+
+      // 1. LOBBY
+      if (state.screen === 'setup') {
+        stage.innerHTML = leaveBar + `
+          <div class="glass-panel rounded-2xl p-6 fade-in space-y-5">
+            <div class="text-center space-y-2">
+              <span class="px-3 py-1 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-300 text-xs font-bold">${state.connStatus || 'غرفة خاصة نشطة'}</span>
+              <h2 class="text-xl font-black text-white">رقم الغرفة الخاصة:</h2>
+              <div class="flex items-center justify-center gap-2">
+                <span class="px-5 py-2.5 rounded-2xl bg-black/60 border-2 border-amber-400 text-3xl font-black gold-text font-mono tracking-widest select-all">${state.roomCode}</span>
+                <button id="btnCopyRoomCode" type="button" class="px-3.5 py-2.5 rounded-xl bg-amber-400 text-emerald-950 font-black text-xs">نسخ الرقم</button>
+              </div>
+              <p class="text-xs text-emerald-200/80">أرسل هذا الرقم لأصدقائك ليدخلوا من جوالاتهم (من 4 إلى 12 لاعباً).</p>
+            </div>
+
+            <div class="space-y-2">
+              <div class="text-xs font-bold text-amber-300">اللاعبون المنضمون (${state.players.length} / 12):</div>
+              <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                ${state.players.map((p, idx) => `
+                  <div class="flex items-center gap-2 px-3 py-2 rounded-xl bg-emerald-950/80 border border-emerald-500/30">
+                    <span class="w-5 h-5 rounded-full bg-amber-400/20 text-amber-300 text-[11px] font-black flex items-center justify-center">${idx + 1}</span>
+                    <span class="text-sm font-bold text-white truncate">${p.name}</span>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+
+            ${isHost ? `
+              <div class="flex flex-col sm:flex-row gap-2.5 pt-2">
+                <button id="btnOnlineStartFacts" type="button" class="flex-1 py-3.5 rounded-xl btn-gold text-sm pulse-ring">
+                  بدء اللعبة — الكل يعبّي حقائقه (${state.players.length} لاعبين)
+                </button>
+                <button id="btnOnlineQuickStart" type="button" class="py-3.5 px-4 rounded-xl bg-emerald-900/80 hover:bg-emerald-800 border border-amber-400/30 text-amber-200 text-xs font-bold">
+                  بدء سريع (حقائق جاهزة)
+                </button>
+              </div>
+            ` : `
+              <div class="p-4 rounded-xl bg-emerald-950/70 border border-emerald-500/30 text-center text-sm text-amber-200 font-bold">
+                بانتظار صاحب الغرفة ليبدأ اللعبة...
+              </div>
+            `}
+          </div>
+        `;
+        bindLeave();
+        const copyBtn = document.getElementById('btnCopyRoomCode');
+        if (copyBtn) copyBtn.addEventListener('click', () => {
+          Sound.click();
+          const txt = state.roomCode;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(txt).catch(() => {});
+          } else {
+            const ta = document.createElement('textarea');
+            ta.value = txt;
+            document.body.appendChild(ta);
+            ta.select();
+            try { document.execCommand('copy'); } catch (e) {}
+            document.body.removeChild(ta);
+          }
+          showToast('تم نسخ رقم الغرفة: ' + txt);
+        });
+        if (isHost) {
+          document.getElementById('btnOnlineStartFacts').addEventListener('click', () => {
+            if (state.players.length < 4) {
+              showToast('تحتاج 4 لاعبين على الأقل في الغرفة للبدء!');
+              return;
+            }
+            Sound.reveal();
+            state.onlineFactsSubmitted = {};
+            state.screen = 'facts_entry';
+            MP.broadcastState();
+            render();
+          });
+          document.getElementById('btnOnlineQuickStart').addEventListener('click', () => {
+            if (state.players.length < 4) {
+              showToast('تحتاج 4 لاعبين على الأقل في الغرفة للبدء!');
+              return;
+            }
+            Sound.reveal();
+            state.players.forEach((p, i) => {
+              p.facts = { ...SAMPLE_FACTS[i % SAMPLE_FACTS.length] };
+            });
+            assignInitialRoles();
+            state.onlineBagsAcked = {};
+            state.screen = 'reveal_bags';
+            MP.broadcastState();
+            render();
+          });
+        }
+        return;
+      }
+
+      // 2. FACTS ENTRY (Simultaneous on each player's own phone!)
+      if (state.screen === 'facts_entry') {
+        const already = me && state.onlineFactsSubmitted[me.id];
+        const doneCount = Object.keys(state.onlineFactsSubmitted).length;
+        const sample = SAMPLE_FACTS[(me ? me.id : 1) % SAMPLE_FACTS.length];
+
+        if (already) {
+          stage.innerHTML = leaveBar + `
+            <div class="glass-panel rounded-2xl p-6 fade-in text-center space-y-4">
+              <span class="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-bold">تم حفظ بطاقتك بنجاح ✓</span>
+              <h2 class="text-2xl font-black gold-text">بانتظار بقية اللاعبين...</h2>
+              <p class="text-sm text-emerald-100">أكمل التسجيل: <strong>${doneCount} من ${state.players.length}</strong> لاعبين</p>
+              <div class="flex flex-wrap justify-center gap-2 pt-2">
+                ${state.players.map(p => `
+                  <span class="px-3 py-1 rounded-full text-xs font-bold ${state.onlineFactsSubmitted[p.id] ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40' : 'bg-black/40 text-amber-200/70 border border-amber-400/20'}">
+                    ${p.name} ${state.onlineFactsSubmitted[p.id] ? '✓' : '...'}
+                  </span>
+                `).join('')}
+              </div>
+            </div>
+          `;
+          bindLeave();
+          return;
+        }
+
+        stage.innerHTML = leaveBar + `
+          <div class="glass-panel rounded-2xl p-6 fade-in space-y-4">
+            <div class="flex items-center justify-between border-b border-amber-500/20 pb-3">
+              <div>
+                <span class="text-xs text-amber-300 font-bold">بطاقة حقائقك السرية (${doneCount}/${state.players.length} جاهزون)</span>
+                <h2 class="text-xl font-extrabold text-white">${me ? me.name : ''}</h2>
+              </div>
+              <button id="btnOnlineAutoFill" type="button" class="px-3 py-1.5 rounded-lg bg-emerald-800/80 hover:bg-emerald-700 text-xs font-bold text-amber-200 border border-amber-400/20">
+                تعبئة عشوائية
+              </button>
+            </div>
+            <p class="text-xs text-emerald-200/80">اكتب معلوماتك سراً في جوالك (لن يراها أحد). تُستخدم لتوليد أدلة غرفة الجوائز إذا صرت المليونير.</p>
+            <div class="space-y-3">
+              <div>
+                <label class="block text-xs font-bold text-amber-300 mb-1">رمزية تدل عليك (كلمة أو لقب)</label>
+                <input id="ofSymbol" type="text" placeholder="مثال: ${sample.symbol}" class="w-full px-3.5 py-2.5 rounded-xl bg-emerald-950/80 border border-emerald-500/30 text-sm text-white focus:border-amber-400 focus:outline-none">
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-amber-300 mb-1">بلد زرته أو تتمنى زيارته</label>
+                <input id="ofCountry" type="text" placeholder="مثال: ${sample.country}" class="w-full px-3.5 py-2.5 rounded-xl bg-emerald-950/80 border border-emerald-500/30 text-sm text-white focus:border-amber-400 focus:outline-none">
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-amber-300 mb-1">شيء تكرهه أو تخاف منه</label>
+                <input id="ofFear" type="text" placeholder="مثال: ${sample.fear}" class="w-full px-3.5 py-2.5 rounded-xl bg-emerald-950/80 border border-emerald-500/30 text-sm text-white focus:border-amber-400 focus:outline-none">
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-amber-300 mb-1">هواية أو موهبة خفية</label>
+                <input id="ofHobby" type="text" placeholder="مثال: ${sample.hobby}" class="w-full px-3.5 py-2.5 rounded-xl bg-emerald-950/80 border border-emerald-500/30 text-sm text-white focus:border-amber-400 focus:outline-none">
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-amber-300 mb-1">حقيقة غريبة لا يعرفها الجميع</label>
+                <input id="ofWeird" type="text" placeholder="مثال: ${sample.weird}" class="w-full px-3.5 py-2.5 rounded-xl bg-emerald-950/80 border border-emerald-500/30 text-sm text-white focus:border-amber-400 focus:outline-none">
+              </div>
+            </div>
+            <button id="btnOnlineSaveFacts" type="button" class="w-full py-3 rounded-xl btn-gold text-sm mt-2">
+              حفظ معلوماتي السرية ✓
+            </button>
+          </div>
+        `;
+        bindLeave();
+        document.getElementById('btnOnlineAutoFill').addEventListener('click', () => {
+          Sound.click();
+          document.getElementById('ofSymbol').value = sample.symbol;
+          document.getElementById('ofCountry').value = sample.country;
+          document.getElementById('ofFear').value = sample.fear;
+          document.getElementById('ofHobby').value = sample.hobby;
+          document.getElementById('ofWeird').value = sample.weird;
+        });
+        document.getElementById('btnOnlineSaveFacts').addEventListener('click', () => {
+          const s = document.getElementById('ofSymbol').value.trim();
+          const c = document.getElementById('ofCountry').value.trim();
+          const f = document.getElementById('ofFear').value.trim();
+          const h = document.getElementById('ofHobby').value.trim();
+          const w = document.getElementById('ofWeird').value.trim();
+          if (!s || !c || !f || !h || !w) {
+            showToast('اكتب جميع الخانات أو اضغط «تعبئة عشوائية»!');
+            return;
+          }
+          Sound.reveal();
+          const facts = { symbol: s, country: c, fear: f, hobby: h, weird: w };
+          if (isHost) {
+            me.facts = facts;
+            state.onlineFactsSubmitted[me.id] = true;
+            MP.checkAllFactsDone();
+          } else {
+            state.onlineFactsSubmitted[me.id] = true;
+            MP.sendToHost({ type: 'SUBMIT_FACTS', playerId: me.id, facts });
+            render();
+          }
+        });
+        return;
+      }
+
+      // 3. REVEAL BAGS (Each player views their own secret bag privately on their own phone!)
+      if (state.screen === 'reveal_bags') {
+        const ackCount = alive.filter(p => state.onlineBagsAcked[p.id]).length;
+        const acked = me && state.onlineBagsAcked[me.id];
+        if (!me || !me.alive) {
+          stage.innerHTML = leaveBar + `
+            <div class="glass-panel rounded-2xl p-6 text-center space-y-3">
+              <h2 class="text-xl font-black text-rose-300">أنت خارج المنافسة (مُقصى)</h2>
+              <p class="text-sm text-emerald-100/80">تراقب الآن الجولة ${state.round} بصمت!</p>
+            </div>
+          `;
+          bindLeave();
+          return;
+        }
+
+        let roleCard = '';
+        if (me.role === 'millionaire') {
+          roleCard = `
+            <div class="rounded-2xl p-5 bg-gradient-to-br from-amber-500/25 to-amber-900/40 border-2 border-amber-400 space-y-3">
+              <div class="flex items-center justify-between">
+                <span class="px-3 py-1 rounded-full bg-amber-400 text-emerald-950 text-xs font-black">حقيبة المليون دولار</span>
+                <span class="text-lg font-black text-amber-300">$1,000,000</span>
+              </div>
+              <h3 class="text-2xl font-black text-white">أنت المليونير السري!</h3>
+              ${state.pendingRevealVoters ? `
+                <div class="p-3 rounded-xl bg-blue-900/50 border border-blue-400/40 text-xs text-blue-100">
+                  <strong>بطاقة كشف المصوّت (الجولة السابقة):</strong> ${state.pendingRevealVoters.length > 0 ? state.pendingRevealVoters.join('، ') : 'لم يصوت ضدك أحد!'}
+                </div>
+              ` : ''}
+              <p class="text-sm text-amber-100/90">أخفِ هويتك ونفّذ مهمتك السرية قبل التصويت:</p>
+              <div class="p-4 rounded-xl bg-black/40 border border-amber-400/40 space-y-2">
+                <div class="text-xs text-amber-300 font-bold">مهمتك السرية لهذه الجولة: ${state.currentAgenda.title}</div>
+                <div class="text-sm font-bold text-white">${state.currentAgenda.desc}</div>
+                ${!state.millionaireChangedAgendaOnce && state.currentAgenda.id !== 0 ? `
+                  <button id="btnOnlineChangeAgenda" type="button" class="mt-2 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-400 hover:text-emerald-950 border border-amber-400/40 text-amber-200 text-xs font-bold transition">
+                    تغيير المهمة (مرة واحدة في اللعبة)
+                  </button>
+                ` : ''}
+              </div>
+              ${state.roundPower && state.roundPenalty ? `
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                  <div class="p-3 rounded-xl bg-blue-950/60 border border-blue-400/40 space-y-1">
+                    <div class="font-black text-blue-300">بطاقة القوة عند النجاح:</div>
+                    <div class="font-bold text-white">${state.roundPower.title}</div>
+                    <div class="text-blue-100/80">${state.roundPower.desc}</div>
+                  </div>
+                  <div class="p-3 rounded-xl bg-rose-950/60 border border-rose-400/40 space-y-1">
+                    <div class="font-black text-rose-300">عقوبة الفشل عند الخسارة:</div>
+                    <div class="font-bold text-white">${state.roundPenalty.title}</div>
+                    <div class="text-rose-100/80">${state.roundPenalty.desc}</div>
+                  </div>
+                </div>
+              ` : ''}
+            </div>
+          `;
+        } else if (me.role === 'clue_holder') {
+          roleCard = `
+            <div class="rounded-2xl p-5 bg-gradient-to-br from-purple-500/25 to-purple-950/50 border-2 border-purple-400 space-y-3">
+              <span class="inline-block px-3 py-1 rounded-full bg-purple-400 text-purple-950 text-xs font-black">حقيبة خاصة</span>
+              <h3 class="text-2xl font-black text-white">أنت حامل الدليل الأول!</h3>
+              <p class="text-sm text-purple-100/90">حقيبتك لا تحتوي على المال، لكنك تبدأ اللعبة بميزة كشف أول تلميح:</p>
+              <div class="p-4 rounded-xl bg-black/40 border border-purple-400/40 text-sm font-bold text-purple-200">
+                ${state.currentClueText}
+              </div>
+            </div>
+          `;
+        } else {
+          roleCard = `
+            <div class="rounded-2xl p-5 bg-emerald-950/80 border border-emerald-500/40 space-y-2">
+              <span class="inline-block px-3 py-1 rounded-full bg-emerald-700 text-emerald-100 text-xs font-bold">حقيبة فارغة</span>
+              <h3 class="text-2xl font-black text-white">أنت ضيف عادي</h3>
+              <p class="text-sm text-emerald-200/85">راقب تصرفات اللاعبين، فز بتحديات غرفة الجوائز لتجمع الأدلة، واكشف المليونير!</p>
+            </div>
+          `;
+        }
+
+        stage.innerHTML = leaveBar + `
+          <div class="glass-panel rounded-2xl p-6 fade-in space-y-5">
+            <div class="text-center">
+              <span class="text-xs font-bold text-amber-300">حقيبتك السرية • الجولة ${state.round} (${ackCount}/${alive.length} جاهزون)</span>
+            </div>
+            ${roleCard}
+            ${acked ? `
+              <div class="p-3.5 rounded-xl bg-emerald-900/70 border border-emerald-400/40 text-center text-xs font-bold text-emerald-200">
+                تم تأكيد اطلاعك ✓ — بانتظار بقية اللاعبين (${ackCount}/${alive.length})...
+              </div>
+            ` : `
+              <button id="btnOnlineAckBag" type="button" class="w-full py-3.5 rounded-xl btn-gold text-sm">
+                فهمت دوري — جاهز للنقاش والتحدي ✓
+              </button>
+            `}
+          </div>
+        `;
+        bindLeave();
+        const chAg = document.getElementById('btnOnlineChangeAgenda');
+        if (chAg) chAg.addEventListener('click', () => {
+          Sound.click();
+          if (isHost) {
+            state.millionaireChangedAgendaOnce = true;
+            state.currentAgenda = pickUniqueAgenda();
+            MP.broadcastState();
+            render();
+          } else {
+            MP.sendToHost({ type: 'CHANGE_AGENDA_ONCE', playerId: me.id });
+          }
+        });
+        const ackBtn = document.getElementById('btnOnlineAckBag');
+        if (ackBtn) ackBtn.addEventListener('click', () => {
+          Sound.click();
+          if (isHost) {
+            state.onlineBagsAcked[me.id] = true;
+            MP.checkAllBagsAcked();
+          } else {
+            state.onlineBagsAcked[me.id] = true;
+            MP.sendToHost({ type: 'ACK_BAG', playerId: me.id });
+            render();
+          }
+        });
+        return;
+      }
+
+      // 4. PRE-CHALLENGE & POST-TROPHY DISCUSSION
+      if (state.screen === 'pre_challenge_discussion' || state.screen === 'discussion') {
+        const isPre = state.screen === 'pre_challenge_discussion';
+        if (isHost) {
+          renderDiscussion(isPre ? 'pre_challenge' : 'pre_vote');
+          stage.insertAdjacentHTML('afterbegin', leaveBar);
+          bindLeave();
+          // Sync timer every 5 seconds and on start/skip
+          MP.broadcastState();
+          const origSkip = document.getElementById('btnSkipToVote');
+          if (origSkip) origSkip.addEventListener('click', () => setTimeout(() => MP.broadcastState(), 50));
+        } else {
+          stage.innerHTML = leaveBar + `
+            <div class="glass-panel rounded-2xl p-6 text-center fade-in space-y-5 border-2 border-amber-400/50">
+              <span class="px-3 py-1 rounded-full bg-rose-500/20 border border-rose-400/40 text-rose-300 text-xs font-black">مرحلة النقاش المباشر • الجولة ${state.round}</span>
+              <h2 class="text-2xl font-black gold-text">${isPre ? 'نقاش ما قبل التحدي (5 دقائق)' : 'وقت النقاش والتحقيق (5 دقائق)'}</h2>
+              <p class="text-sm text-emerald-100/85">${isPre ? 'تحدثوا وحللوا النظرات والشكوك حول هوية المليونير!' : 'ناقشوا الأدلة واستجوبوا المشتبه بهم قبل التصويت السري!'}</p>
+              <div class="p-4 rounded-xl bg-black/45 border border-amber-400/30 text-xs text-amber-200 font-bold">
+                المؤقت وموسيقى التوتر يعملان عند صاحب الغرفة — سينتقل جوالك تلقائياً للمرحلة التالية!
+              </div>
+            </div>
+          `;
+          bindLeave();
+        }
+        return;
+      }
+
+      // 5. CHALLENGE
+      if (state.screen === 'challenge') {
+        if (isHost) {
+          renderChallenge();
+          stage.insertAdjacentHTML('afterbegin', leaveBar);
+          bindLeave();
+          const confBtn = document.getElementById('btnConfirmWinners');
+          if (confBtn) confBtn.addEventListener('click', () => setTimeout(() => MP.broadcastState(), 50));
+          const newChBtn = document.getElementById('btnNewChallenge');
+          if (newChBtn) newChBtn.addEventListener('click', () => setTimeout(() => MP.broadcastState(), 50));
+        } else {
+          const ch = state.currentChallenge;
+          stage.innerHTML = leaveBar + `
+            <div class="glass-panel rounded-2xl p-6 fade-in space-y-4 text-center">
+              <span class="text-xs font-bold text-amber-300">الجولة ${state.round} • تحدي غرفة الجوائز</span>
+              <h2 class="text-2xl font-black text-white">${ch ? ch.title : ''}</h2>
+              <p class="text-base text-emerald-100 leading-relaxed bg-emerald-950/60 p-4 rounded-xl border border-emerald-500/20">${ch ? ch.desc : ''}</p>
+              <p class="text-xs text-amber-200/80">المؤقت وتسجيل الفائزين عند صاحب الغرفة...</p>
+            </div>
+          `;
+          bindLeave();
+        }
+        return;
+      }
+
+      // 6. PICK TROPHY KEEPER
+      if (state.screen === 'pick_trophy_keeper') {
+        if (isHost) {
+          renderPickTrophyKeeper();
+          stage.insertAdjacentHTML('afterbegin', leaveBar);
+          bindLeave();
+          document.querySelectorAll('.btn-pick-keeper').forEach(b => {
+            b.addEventListener('click', () => setTimeout(() => MP.broadcastState(), 50));
+          });
+        } else {
+          stage.innerHTML = leaveBar + `
+            <div class="glass-panel rounded-2xl p-6 text-center fade-in space-y-3">
+              <h2 class="text-2xl font-black gold-text">اختيار من يدخل غرفة الأدلة</h2>
+              <p class="text-sm text-emerald-100">يتفق الفائزون بالتحدي على لاعب واحد ليدخل غرفة الجوائز الآن...</p>
+            </div>
+          `;
+          bindLeave();
+        }
+        return;
+      }
+
+      // 7. TROPHY ROOM (Only the Trophy Winner sees the secret clue/inspect/card on their phone!)
+      if (state.screen === 'trophy_room') {
+        const winner = state.players.find(p => p.id === state.trophyWinnerId);
+        const isMyTrophy = me && winner && me.id === winner.id;
+        if (!isMyTrophy) {
+          stage.innerHTML = leaveBar + `
+            <div class="glass-panel rounded-2xl p-8 text-center fade-in space-y-4">
+              <span class="px-3 py-1 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-300 text-xs font-bold">غرفة الجوائز مغلقة حالياً</span>
+              <h2 class="text-2xl font-black gold-text">${winner ? winner.name : 'الفائز'} داخل غرفة الأدلة الآن!</h2>
+              <p class="text-sm text-emerald-100/85">يقرأ الدليل السري على جواله الخاص... استعدوا للنقاش فور خروجه!</p>
+            </div>
+          `;
+          bindLeave();
+          return;
+        }
+
+        // Render Trophy Room privately for `me`
+        const isMil = winner.role === 'millionaire';
+        const others = alive.filter(p => p.id !== winner.id);
+        const inspected = state.inspectedPlayerId ? state.players.find(p => p.id === state.inspectedPlayerId) : null;
+        const isInspectMode = state.trophyOutcome === 'inspect' || (state.trophyOutcome === 'special_card' && state.currentSpecialCard && state.currentSpecialCard.id === 'guest_inspect');
+
+        let bodyHtml = '';
+        if (isMil) {
+          bodyHtml = `
+            <div class="p-5 rounded-2xl bg-black/45 border-2 border-amber-400/60 text-center space-y-2">
+              <div class="text-xs font-bold text-amber-300">حالة غرفة الأدلة:</div>
+              <p class="text-lg font-extrabold text-amber-300 leading-relaxed">لا يوجد دليل، أنت المليونير!</p>
+            </div>
+            <div class="p-3 rounded-xl bg-amber-500/15 border border-amber-400/30 text-xs text-amber-200 font-bold text-center">يمكنك تأليف دليل وهمي عند العودة للنقاش لتضليل البقية!</div>
+          `;
+        } else if (isInspectMode && !inspected) {
+          bodyHtml = `
+            <div class="space-y-3">
+              <p class="text-sm text-purple-200 font-bold text-center">اختر لاعباً لفحص صندوقه سراً الآن:</p>
+              <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                ${others.map(o => `
+                  <button type="button" data-inspect-id="${o.id}" class="btn-online-inspect py-3 px-3 rounded-xl bg-emerald-900/80 hover:bg-purple-400 hover:text-purple-950 border border-purple-400/40 text-white font-bold text-sm transition">
+                    ${o.name}
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+          `;
+        } else if (isInspectMode && inspected) {
+          const targetIsMil = inspected.role === 'millionaire' && !state.disguiseBagNext;
+          bodyHtml = `
+            <div class="p-5 rounded-2xl bg-black/45 border-2 ${targetIsMil ? 'border-amber-400' : 'border-emerald-400/60'} text-center space-y-2">
+              <div class="text-xs font-bold text-purple-300">نتيجة فحص صندوق ${inspected.name}:</div>
+              <p class="text-xl font-black ${targetIsMil ? 'text-amber-300' : 'text-emerald-300'}">
+                ${targetIsMil ? `صندوق ${inspected.name} يحتوي على المليون دولار! (هو المليونير)` : `صندوق ${inspected.name} فارغ! (ضيف عادي)`}
+              </p>
+            </div>
+          `;
+        } else if (state.trophyOutcome === 'special_card' && state.currentSpecialCard) {
+          const card = state.currentSpecialCard;
+          bodyHtml = `
+            <div class="p-5 rounded-2xl bg-gradient-to-br from-purple-500/25 to-amber-500/20 border-2 border-amber-400 text-center space-y-2">
+              <span class="px-3 py-1 rounded-full bg-amber-400 text-emerald-950 text-xs font-black">بطاقة قدرة خاصة — مفعلة الآن!</span>
+              <h3 class="text-xl font-black text-white pt-1">${card.title}</h3>
+              <p class="text-sm text-amber-100 leading-relaxed">${card.desc}</p>
+            </div>
+          `;
+        } else if (state.trophyOutcome === 'double_choice') {
+          bodyHtml = `
+            <p class="text-sm text-amber-200 font-bold text-center">خيار غرفة الجوائز المزدوج (عقوبة فشل المليونير):</p>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button id="btnOnlineP59Clue" type="button" class="p-4 rounded-2xl bg-amber-500/20 hover:bg-amber-400 hover:text-emerald-950 border-2 border-amber-400/50 text-amber-200 font-black text-sm transition">
+                سماع دليل عن المليونير
+              </button>
+              <button id="btnOnlineP59Inspect" type="button" class="p-4 rounded-2xl bg-purple-500/20 hover:bg-purple-400 hover:text-purple-950 border-2 border-purple-400/50 text-purple-200 font-black text-sm transition">
+                فحص حقيبة أي لاعب
+              </button>
+            </div>
+          `;
+        } else {
+          bodyHtml = `
+            <div class="p-5 rounded-2xl bg-black/45 border-2 border-amber-400/60 text-center space-y-2">
+              <div class="text-xs font-bold text-amber-300">${state.trophyOutcome === 'team_clue' ? 'دليل نتيجة التحدي:' : 'الدليل السري عن المليونير الحالي:'}</div>
+              <p class="text-lg font-extrabold text-white leading-relaxed">${state.currentClueText}</p>
+            </div>
+          `;
+        }
+
+        const canExit = isMil || (state.trophyOutcome !== 'double_choice' && (!isInspectMode || Boolean(inspected)));
+        stage.innerHTML = leaveBar + `
+          <div class="glass-panel rounded-2xl p-6 fade-in space-y-5">
+            <div class="text-center space-y-1">
+              <span class="px-3 py-1 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-300 text-xs font-bold">غرفة الجوائز (سري لك فقط)</span>
+              <h2 class="text-2xl font-black text-white">مرحباً بك يا ${winner.name}</h2>
+            </div>
+            ${bodyHtml}
+            ${canExit ? `
+              <button id="btnOnlineExitTrophy" type="button" class="w-full py-3.5 rounded-xl btn-gold text-base">
+                أغلق الغرفة — بدء مؤقت النقاش
+              </button>
+            ` : ''}
+          </div>
+        `;
+        bindLeave();
+
+        const cBtn = document.getElementById('btnOnlineP59Clue');
+        if (cBtn) cBtn.addEventListener('click', () => {
+          Sound.reveal();
+          if (isHost) { state.trophyOutcome = 'fact_clue'; MP.broadcastState(); render(); }
+          else MP.sendToHost({ type: 'TROPHY_CHOICE', playerId: me.id, choice: 'clue' });
+        });
+        const iBtn = document.getElementById('btnOnlineP59Inspect');
+        if (iBtn) iBtn.addEventListener('click', () => {
+          Sound.click();
+          if (isHost) { state.trophyOutcome = 'inspect'; MP.broadcastState(); render(); }
+          else MP.sendToHost({ type: 'TROPHY_CHOICE', playerId: me.id, choice: 'inspect' });
+        });
+        document.querySelectorAll('.btn-online-inspect').forEach(b => {
+          b.addEventListener('click', (e) => {
+            Sound.reveal();
+            const tid = Number(e.currentTarget.dataset.inspectId);
+            if (isHost) { state.inspectedPlayerId = tid; MP.broadcastState(); render(); }
+            else MP.sendToHost({ type: 'TROPHY_INSPECT', playerId: me.id, targetId: tid });
+          });
+        });
+        const exBtn = document.getElementById('btnOnlineExitTrophy');
+        if (exBtn) exBtn.addEventListener('click', () => {
+          Sound.click();
+          if (isHost) {
+            state.timerSeconds = state.nextDiscussionSec || 300;
+            state.screen = 'discussion';
+            MP.broadcastState();
+            render();
+          } else {
+            MP.sendToHost({ type: 'TROPHY_DONE', playerId: me.id });
+          }
+        });
+        return;
+      }
+
+      // 8. SECRET VOTING (All alive players vote simultaneously on their own phones!)
+      if (state.screen === 'voting') {
+        if (!me || !me.alive) {
+          stage.innerHTML = leaveBar + `
+            <div class="glass-panel rounded-2xl p-6 text-center space-y-3">
+              <h2 class="text-xl font-black text-rose-300">عشاء الإقصاء جارٍ الآن</h2>
+              <p class="text-sm text-emerald-100/80">اللاعبون الأحياء يصوّتون سراً من جوالاتهم...</p>
+            </div>
+          `;
+          bindLeave();
+          return;
+        }
+
+        const votedCount = alive.filter(p => state.onlineVotesSubmitted[p.id]).length;
+        const alreadyVoted = state.onlineVotesSubmitted[me.id];
+        if (alreadyVoted) {
+          stage.innerHTML = leaveBar + `
+            <div class="glass-panel rounded-2xl p-6 text-center fade-in space-y-4">
+              <span class="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-bold">تم تسجيل صوتك السري ✓</span>
+              <h2 class="text-2xl font-black gold-text">بانتظار بقية المصوّتين...</h2>
+              <p class="text-sm text-emerald-100">صوّت حتى الآن: <strong>${votedCount} من ${alive.length}</strong> لاعبين</p>
+              <div class="flex flex-wrap justify-center gap-2">
+                ${alive.map(p => `
+                  <span class="px-3 py-1 rounded-full text-xs font-bold ${state.onlineVotesSubmitted[p.id] ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40' : 'bg-black/40 text-amber-200/70 border border-amber-400/20'}">
+                    ${p.name} ${state.onlineVotesSubmitted[p.id] ? '✓' : '...'}
+                  </span>
+                `).join('')}
+              </div>
+            </div>
+          `;
+          bindLeave();
+          return;
+        }
+
+        const isMil = me.role === 'millionaire' && !state.revoteRound;
+        let targets = state.revoteRound
+          ? alive.filter(p => state.revoteCandidates.includes(p.id) && p.id !== me.id)
+          : alive.filter(p => p.id !== me.id);
+        if (targets.length === 0) targets = alive.filter(p => p.id !== me.id);
+
+        if (isMil && state.currentAgenda.id === 0 && state.agendaSuccess === null) {
+          state.agendaSuccess = false;
+        }
+
+        const previewPower = (isMil && state.agendaSuccess === true) ? (state.noPowerNextRound ? null : state.roundPower) : null;
+        const previewPenalty = (isMil && state.agendaSuccess === false) ? state.roundPenalty : null;
+
+        stage.innerHTML = leaveBar + `
+          <div class="glass-panel rounded-2xl p-6 fade-in space-y-5">
+            <div class="border-b border-amber-500/20 pb-3">
+              <span class="text-xs font-bold ${state.revoteRound ? 'text-rose-300' : 'text-amber-300'}">${state.revoteRound ? 'إعادة التصويت (تعادل)' : 'التصويت السري المباشر'} • (${votedCount}/${alive.length})</span>
+              <h2 class="text-2xl font-black text-white">${me.name}، من تظنه المليونير؟</h2>
+            </div>
+
+            ${isMil ? `
+              <div class="p-4 rounded-2xl bg-amber-500/15 border-2 border-amber-400/50 space-y-3">
+                <div class="text-xs font-black text-amber-300">قسم سري للمليونير فقط — مهمتك: «${state.currentAgenda.title}»</div>
+                <p class="text-xs text-amber-100">${state.currentAgenda.desc}</p>
+                ${state.currentAgenda.id === 0 ? `
+                  <div class="text-xs font-bold text-rose-300">تُطبق عليك عقوبة الفشل تلقائياً في هذه الجولة.</div>
+                ` : `
+                  <div class="text-xs font-bold text-white">هل نجحت في تنفيذ المهمة السرية قبل التصويت؟</div>
+                  <div class="grid grid-cols-2 gap-2">
+                    <button type="button" id="btnOnlineAgYes" class="py-2 rounded-xl text-xs font-black border transition ${state.agendaSuccess === true ? 'bg-emerald-500 text-emerald-950 border-emerald-300' : 'bg-black/40 text-emerald-200 border-emerald-500/30'}">
+                      نعم، نجحت! (قوة)
+                    </button>
+                    <button type="button" id="btnOnlineAgNo" class="py-2 rounded-xl text-xs font-black border transition ${state.agendaSuccess === false ? 'bg-rose-500 text-white border-rose-300' : 'bg-black/40 text-rose-200 border-rose-500/30'}">
+                      لا، فشلت (عقوبة)
+                    </button>
+                  </div>
+                `}
+                ${previewPower ? `
+                  <div class="p-2.5 rounded-lg bg-blue-900/50 border border-blue-400/40 text-xs text-blue-100 space-y-2">
+                    <div><strong>قوتك المفعلة: ${previewPower.title}</strong> — ${previewPower.desc}</div>
+                    ${previewPower.needsTarget ? `
+                      <div class="pt-1 border-t border-blue-400/30 space-y-1.5">
+                        <div class="font-bold text-amber-300">اختر اللاعب المستهدف بهذه القوة:</div>
+                        <div class="flex flex-wrap gap-1.5">
+                          ${targets.map(pt => `
+                            <button type="button" data-power-target="${pt.id}" class="btn-online-pt px-2.5 py-1 rounded-lg text-xs font-bold border ${state.powerTargetId === pt.id ? 'bg-amber-400 text-emerald-950 border-amber-200' : 'bg-black/40 text-blue-100 border-blue-400/30'}">${pt.name}</button>
+                          `).join('')}
+                        </div>
+                      </div>
+                    ` : ''}
+                  </div>
+                ` : ''}
+                ${previewPenalty ? `<div class="p-2.5 rounded-lg bg-rose-900/50 border border-rose-400/40 text-xs text-rose-100"><strong>عقوبتك: ${previewPenalty.title}</strong> — ${previewPenalty.desc}</div>` : ''}
+              </div>
+            ` : ''}
+
+            <div class="space-y-2">
+              <div class="text-xs font-bold text-emerald-200">اختر لاعباً للتصويت ضده:</div>
+              <div class="grid grid-cols-2 gap-2.5">
+                ${targets.map(t => `
+                  <button type="button" data-target-id="${t.id}" class="btn-online-vt py-3 px-3 rounded-xl border text-sm font-bold transition ${state.votes[me.id] === t.id ? 'bg-amber-400 text-emerald-950 border-amber-200' : 'bg-emerald-950/70 hover:bg-emerald-900 text-white border-emerald-500/30'}">
+                    ${t.name} ${t.immune ? ' (محصّن)' : ''}
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+
+            <button id="btnOnlineSendVote" type="button" class="w-full py-3.5 rounded-xl btn-gold text-sm">
+              إرسال صوتي السري ✓
+            </button>
+          </div>
+        `;
+        bindLeave();
+
+        if (isMil) {
+          const yBtn = document.getElementById('btnOnlineAgYes');
+          if (yBtn) yBtn.addEventListener('click', () => {
+            Sound.reveal();
+            state.agendaSuccess = true;
+            state.powerTargetId = null;
+            renderOnlineStage();
+          });
+          const nBtn = document.getElementById('btnOnlineAgNo');
+          if (nBtn) nBtn.addEventListener('click', () => {
+            Sound.danger();
+            state.agendaSuccess = false;
+            state.powerTargetId = null;
+            renderOnlineStage();
+          });
+          document.querySelectorAll('.btn-online-pt').forEach(b => {
+            b.addEventListener('click', (e) => {
+              Sound.click();
+              state.powerTargetId = Number(e.currentTarget.dataset.powerTarget);
+              renderOnlineStage();
+            });
+          });
+        }
+
+        document.querySelectorAll('.btn-online-vt').forEach(b => {
+          b.addEventListener('click', (e) => {
+            Sound.click();
+            state.votes[me.id] = Number(e.currentTarget.dataset.targetId);
+            renderOnlineStage();
+          });
+        });
+
+        document.getElementById('btnOnlineSendVote').addEventListener('click', () => {
+          if (!state.votes[me.id]) {
+            showToast('اختر لاعباً للتصويت ضده أولاً!');
+            return;
+          }
+          if (isMil && state.agendaSuccess === null) {
+            showToast('حدد أولاً هل نجحت في مهمتك السرية أم فشلت!');
+            return;
+          }
+          Sound.reveal();
+          const payload = {
+            type: 'SUBMIT_VOTE',
+            playerId: me.id,
+            targetId: state.votes[me.id],
+            agendaSuccess: isMil ? state.agendaSuccess : null,
+            powerTargetId: isMil ? state.powerTargetId : null
+          };
+          if (isHost) {
+            MP.handleHostMessage(null, payload);
+          } else {
+            state.onlineVotesSubmitted[me.id] = true;
+            MP.sendToHost(payload);
+            render();
+          }
+        });
+        return;
+      }
+
+      // 9. ROUND RESULTS
+      if (state.screen === 'round_results') {
+        renderRoundResults();
+        stage.insertAdjacentHTML('afterbegin', leaveBar);
+        bindLeave();
+        if (isHost) {
+          const rBtn = document.getElementById('btnStartRevote');
+          if (rBtn) rBtn.addEventListener('click', () => {
+            state.onlineVotesSubmitted = {};
+            setTimeout(() => MP.broadcastState(), 50);
+          });
+          const nBtn = document.getElementById('btnNextRound');
+          if (nBtn) nBtn.addEventListener('click', () => {
+            state.onlineBagsAcked = {};
+            state.onlineVotesSubmitted = {};
+            setTimeout(() => MP.broadcastState(), 50);
+          });
+        } else {
+          const rBtn = document.getElementById('btnStartRevote');
+          if (rBtn) rBtn.remove();
+          const nBtn = document.getElementById('btnNextRound');
+          if (nBtn) {
+            nBtn.outerHTML = `<div class="p-3.5 rounded-xl bg-emerald-950/80 border border-amber-400/30 text-center text-xs font-bold text-amber-200">بانتظار صاحب الغرفة للانتقال للمرحلة التالية...</div>`;
+          }
+        }
+        return;
+      }
+
+      // 10. FINAL CHALLENGE
+      if (state.screen === 'final_challenge') {
+        if (isHost) {
+          renderFinalChallenge();
+          stage.insertAdjacentHTML('afterbegin', leaveBar);
+          bindLeave();
+          document.querySelectorAll('.btn-final-winner').forEach(b => {
+            b.addEventListener('click', () => {
+              state.onlineFinalSwapsDone = {};
+              setTimeout(() => MP.broadcastState(), 50);
+            });
+          });
+        } else {
+          stage.innerHTML = leaveBar + `
+            <div class="glass-panel rounded-2xl p-6 text-center fade-in space-y-3">
+              <span class="px-3 py-1 rounded-full bg-amber-400/20 text-amber-300 text-xs font-black">المواجهة النهائية — آخر ${alive.length} لاعبين</span>
+              <h2 class="text-2xl font-black gold-text">التحدي النهائي الحاسم</h2>
+              <p class="text-sm text-emerald-100">العبوا التحدي النهائي! الفائز يحصل على ميزة اللعب أخيراً في تبديل الحقائب السري...</p>
+            </div>
+          `;
+          bindLeave();
+        }
+        return;
+      }
+
+      // 11. FINAL SWAP (Each finalist takes their secret turn on their own phone!)
+      if (state.screen === 'final_swap') {
+        const currentId = state.finalSwapOrder[state.turnIdx];
+        const current = state.players.find(p => p.id === currentId);
+        const isMyTurn = me && current && me.id === current.id;
+
+        if (!isMyTurn) {
+          stage.innerHTML = leaveBar + `
+            <div class="glass-panel rounded-2xl p-8 text-center fade-in space-y-4">
+              <span class="px-3 py-1 rounded-full bg-amber-400/20 text-amber-300 text-xs font-bold">التبديل النهائي السري (${state.turnIdx + 1}/${state.finalSwapOrder.length})</span>
+              <h2 class="text-2xl font-black gold-text">دور ${current ? current.name : ''} الآن</h2>
+              <p class="text-sm text-emerald-100/85">يقرر سراً على جواله هل يبدّل الحقائب أم يُبقيها كما هي...</p>
+            </div>
+          `;
+          bindLeave();
+          return;
+        }
+
+        const isMil = current.role === 'millionaire';
+        const pairSwaps = [];
+        for (let i = 0; i < alive.length; i++) {
+          for (let j = i + 1; j < alive.length; j++) {
+            const p1 = alive[i];
+            const p2 = alive[j];
+            const involvesSelf = p1.id === current.id || p2.id === current.id;
+            const label = involvesSelf
+              ? `تبديل حقيبتي مع حقيبة ${(p1.id === current.id ? p2 : p1).name}`
+              : `تبديل حقيبة ${p1.name} مع حقيبة ${p2.name}`;
+            pairSwaps.push({ id1: p1.id, id2: p2.id, label, involvesSelf });
+          }
+        }
+
+        stage.innerHTML = leaveBar + `
+          <div class="glass-panel rounded-2xl p-6 fade-in space-y-5">
+            <div class="text-center space-y-1">
+              <span class="px-3 py-1 rounded-full bg-amber-400/20 text-amber-300 text-xs font-bold">دورك السري (${state.turnIdx + 1} من ${state.finalSwapOrder.length})</span>
+              <h2 class="text-2xl font-black text-white">${current.name}، حقيبتك الحالية: <span class="${isMil ? 'text-amber-300' : 'text-emerald-300'}">${isMil ? 'المليون دولار!' : 'فارغة'}</span></h2>
+              <p class="text-sm text-emerald-100">اختر قرارك السري على جوالك الآن:</p>
+            </div>
+            <div class="space-y-2.5">
+              <button id="btnOnlineKeepBag" type="button" class="w-full py-3 rounded-xl bg-emerald-800 hover:bg-emerald-700 border border-emerald-400/40 text-white font-bold text-sm">
+                الإبقاء على الحقائب كما هي (بدون تبديل)
+              </button>
+              ${pairSwaps.map(sw => `
+                <button type="button" data-swap-a="${sw.id1}" data-swap-b="${sw.id2}" class="btn-online-swap w-full py-3 rounded-xl ${sw.involvesSelf ? 'bg-amber-500/20 border-amber-400/40 text-amber-200' : 'bg-purple-500/20 border-purple-400/40 text-purple-200'} hover:bg-amber-400 hover:text-emerald-950 border font-bold text-sm transition">
+                  ${sw.label}
+                </button>
+              `).join('')}
+            </div>
+          </div>
+        `;
+        bindLeave();
+
+        const sendSwap = (swapA, swapB) => {
+          Sound.reveal();
+          const payload = { type: 'SUBMIT_FINAL_SWAP', playerId: me.id, swapA, swapB };
+          if (isHost) {
+            MP.handleHostMessage(null, payload);
+          } else {
+            MP.sendToHost(payload);
+          }
+        };
+
+        document.getElementById('btnOnlineKeepBag').addEventListener('click', () => sendSwap(null, null));
+        document.querySelectorAll('.btn-online-swap').forEach(b => {
+          b.addEventListener('click', (e) => {
+            sendSwap(Number(e.currentTarget.dataset.swapA), Number(e.currentTarget.dataset.swapB));
+          });
+        });
+        return;
+      }
+
+      // 12. GAME OVER
+      if (state.screen === 'game_over') {
+        renderGameOver();
+        stage.insertAdjacentHTML('afterbegin', leaveBar);
+        bindLeave();
+        if (isHost) {
+          const pBtn = document.getElementById('btnPlayAgain');
+          if (pBtn) pBtn.addEventListener('click', () => setTimeout(() => MP.broadcastState(), 50));
+        } else {
+          const pBtn = document.getElementById('btnPlayAgain');
+          if (pBtn) pBtn.outerHTML = `<div class="p-3.5 rounded-xl bg-emerald-950/80 border border-amber-400/30 text-center text-xs font-bold text-amber-200">بانتظار صاحب الغرفة لبدء لعبة جديدة...</div>`;
+        }
+      }
+    }
 
     // Boot
     render();
