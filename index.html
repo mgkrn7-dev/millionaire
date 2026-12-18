@@ -2600,12 +2600,14 @@
       }
 
       // Power 42: transfer_million_random transfers Millionaire bag to a random other alive player if Millionaire survived
+      let bagTransferredNotice = null;
       if (!wasMil && mil.alive && effectivePower && effectivePower.id === 'transfer_million_random') {
         const candidates = list.filter(p => p.alive && p.id !== mil.id);
         if (candidates.length > 0) {
           const heir = candidates[Math.floor(Math.random() * candidates.length)];
           mil.role = 'guest';
           heir.role = 'millionaire';
+          bagTransferredNotice = 'نفّذ المليونير مهمته السرية بنجاح، وانتقلت حقيبة المليون دولار سراً إلى لاعب آخر الآن!';
         }
       }
 
@@ -2620,7 +2622,8 @@
         eliminatedList: topPlayers,
         wasMillionaire: wasMil,
         hideCounts: Boolean(!state.revoteRound && effectivePower && effectivePower.id === 'hide_vote_counts'),
-        publicPenaltyNotice
+        publicPenaltyNotice,
+        bagTransferredNotice
       };
 
       state.screen = 'round_results';
@@ -2676,6 +2679,15 @@
             </div>
           </div>
           `}
+
+          ${sum.bagTransferredNotice ? `
+            <div class="p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-amber-400/35 via-amber-500/25 to-yellow-400/30 border-2 border-amber-300 shadow-lg shadow-amber-500/25 text-center space-y-1.5">
+              <div class="inline-block px-3 py-0.5 rounded-full bg-amber-400 text-emerald-950 text-xs font-black">انتقال حقيبة المليون!</div>
+              <p class="text-sm sm:text-base font-black text-amber-200 leading-relaxed">
+                ${sum.bagTransferredNotice}
+              </p>
+            </div>
+          ` : ''}
 
           ${sum.publicPenaltyNotice ? `
             <div class="p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-amber-400/30 via-amber-500/20 to-yellow-500/25 border-2 border-amber-400 shadow-lg shadow-amber-500/20 text-center space-y-1.5">
