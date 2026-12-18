@@ -739,14 +739,19 @@
         return chosen.text;
       }
 
-      const fallback = [
-        `رمزية المليونير التي اختارها لنفسه هي: «${f.symbol}».`,
-        `المليونير زار أو يتمنى زيارة: «${f.country}».`,
-        `من حقائق المليونير: «${f.weird}».`,
-        `المليونير يكره أو يخاف من: «${f.fear}».`,
-        `إحدى حقائق المليونير تشير إلى: «${f.hobby}».`
-      ];
-      return fallback[Math.floor(Math.random() * fallback.length)];
+      // All 5 personal facts of this Millionaire were already revealed — never repeat any of them!
+      if (state.challengeWinners && state.challengeWinners.length > 0) {
+        const milWon = state.challengeWinners.includes(mil.id);
+        const losers = alivePlayers().filter(p => !state.challengeWinners.includes(p.id));
+        const winners = alivePlayers().filter(p => state.challengeWinners.includes(p.id));
+        const milGroup = milWon ? winners : losers;
+        if (milGroup.length >= 3) {
+          return !milWon
+            ? `المليونير هو أحد لاعبي الفريق الخاسر في التحدي الأخير (${losers.map(l => l.name).join('، ')}).`
+            : `المليونير كان ضمن الفائزين في التحدي الأخير (${winners.map(w => w.name).join('، ')}).`;
+        }
+      }
+      return 'تم كشف جميع الحقائق الشخصية الخمس لهذا المليونير مسبقاً — راجعوا الأدلة التي ظهرت في الجولات السابقة!';
     }
 
     function pickUniqueAgenda() {
@@ -960,6 +965,7 @@
           millionaireChangedAgendaOnce: state.millionaireChangedAgendaOnce,
           pendingRevealVoters: state.pendingRevealVoters,
           currentClueText: state.currentClueText,
+          usedClueKeys: state.usedClueKeys,
           currentChallenge: state.currentChallenge,
           challengeWinners: state.challengeWinners,
           trophyWinnerId: state.trophyWinnerId,
@@ -1153,6 +1159,7 @@
           state.millionaireChangedAgendaOnce = s.millionaireChangedAgendaOnce;
           state.pendingRevealVoters = s.pendingRevealVoters;
           state.currentClueText = s.currentClueText;
+          state.usedClueKeys = s.usedClueKeys || {};
           state.currentChallenge = s.currentChallenge;
           state.challengeWinners = s.challengeWinners || [];
           state.trophyWinnerId = s.trophyWinnerId;
@@ -1685,8 +1692,22 @@
           state.currentClueText = `المليونير كان ضمن الفائزين في التحدي (${winners.map(w => w.name).join('، ')}).`;
         }
       } else {
-        state.trophyOutcome = 'fact_clue';
-        state.currentClueText = pickClueForMillionaire(mil, false);
+        const usedKeys = state.usedClueKeys[mil.id] || [];
+        const hasUnusedPersonalFact = ['symbol', 'country', 'fear', 'hobby', 'weird'].some(k => !usedKeys.includes(k));
+        if (hasUnusedPersonalFact) {
+          state.trophyOutcome = 'fact_clue';
+          state.currentClueText = pickClueForMillionaire(mil, false);
+        } else if (canSuspectCheck) {
+          state.trophyOutcome = 'suspect_check';
+        } else if (canTeamClue) {
+          state.trophyOutcome = 'team_clue';
+          state.currentClueText = !milWon
+            ? `المليونير هو أحد لاعبي الفريق الخاسر في التحدي (${losers.map(l => l.name).join('، ')}).`
+            : `المليونير كان ضمن الفائزين في التحدي (${winners.map(w => w.name).join('، ')}).`;
+        } else {
+          state.trophyOutcome = 'fact_clue';
+          state.currentClueText = pickClueForMillionaire(mil, false);
+        }
       }
 
       state.lastTrophyOutcome = state.trophyOutcome;
@@ -2425,9 +2446,11 @@
           publicPenaltyNotice = `عقوبة كشف الطول (بعد التصويت): اسم المليونير مكون من ${mil.name.replace(/\s+/g, '').length} أحرف!`;
         } else if (effPen.id === 'expose_symbol') {
           const f = mil.facts || SAMPLE_FACTS[0];
+          state.usedClueKeys[mil.id] = [...new Set([...(state.usedClueKeys[mil.id] || []), 'symbol'])];
           publicPenaltyNotice = `عقوبة كشف الرمزية (بعد التصويت): رمزية المليونير هي «${f.symbol}»!`;
         } else if (effPen.id === 'expose_country') {
           const f = mil.facts || SAMPLE_FACTS[0];
+          state.usedClueKeys[mil.id] = [...new Set([...(state.usedClueKeys[mil.id] || []), 'country'])];
           publicPenaltyNotice = `عقوبة كشف البلد (بعد التصويت): البلد المذكور في بطاقة المليونير هو «${f.country}»!`;
         } else if (effPen.id === 'reveal_who_mil_voted' && milTargetId) {
           const mt = list.find(p => p.id === milTargetId);
