@@ -561,9 +561,9 @@
     ];
 
     const GUEST_CARDS = [
-      { id: 'guest_immunity', title: 'بطاقة الحصانة من الخروج', desc: 'تحميك من الإقصاء تماماً في التصويت عند تفعيلها.' },
+      { id: 'guest_immunity', title: 'بطاقة الحصانة من الخروج', desc: 'تحميك من الإقصاء تماماً في تصويت هذه الجولة؛ حتى لو صوّت الجميع ضدك لن تخرج وينتهي التصويت دون إقصائك.' },
       { id: 'guest_inspect', title: 'بطاقة فحص الصندوق', desc: 'تتيح لك فحص صندوق أي لاعب لتعرف هل هو المليونير أم لا.' },
-      { id: 'guest_cancel_power', title: 'بطاقة إلغاء قوة المليونير', desc: 'تُلغي مفعول بطاقة القوة التي فعّلها المليونير في هذه الجولة.' }
+      { id: 'guest_cancel_power', title: 'بطاقة إلغاء قوة المليونير', desc: 'تُفعل مباشرة وتُلغي مفعول بطاقة القوة التي كسبها المليونير في هذه الجولة فلا يستفيد منها.' }
     ];
 
     const SAMPLE_FACTS = [
@@ -1662,7 +1662,7 @@
       const r = Math.random() * 100;
       if (r < 10 && state.lastTrophyOutcome !== 'inspect') {
         state.trophyOutcome = 'inspect';
-      } else if (r < 30 && !state.specialCardAwardedInGame) {
+      } else if (r < 20 && !state.specialCardAwardedInGame) {
         state.trophyOutcome = 'special_card';
         state.specialCardAwardedInGame = true;
         const card = GUEST_CARDS[Math.floor(Math.random() * GUEST_CARDS.length)];
@@ -1675,9 +1675,9 @@
             state.cancelMillionairePowerThisRound = true;
           }
         }
-      } else if (r < 55 && canSuspectCheck) {
+      } else if (r < 34 && canSuspectCheck) {
         state.trophyOutcome = 'suspect_check';
-      } else if (r < 72 && canTeamClue) {
+      } else if (r < 45 && canTeamClue) {
         state.trophyOutcome = 'team_clue';
         if (!milWon) {
           state.currentClueText = `المليونير هو أحد لاعبي الفريق الخاسر في التحدي (${losers.map(l => l.name).join('، ')}).`;
@@ -2463,24 +2463,42 @@
         return;
       }
 
-      // Eligible players for elimination
+      // Eligible players for elimination (immune players cannot be eliminated)
       const candidatePool = state.revoteRound
         ? list.filter(p => state.revoteCandidates.includes(p.id))
         : list;
-      let eligible = candidatePool.filter(p => !p.immune);
-      if (eligible.length === 0) eligible = candidatePool;
+      const eligible = candidatePool.filter(p => !p.immune);
 
-      let maxVotes = -1;
+      let maxVotes = 0;
       let topPlayers = [];
       eligible.forEach(p => {
         const c = counts[p.id] || 0;
         if (c > maxVotes) {
           maxVotes = c;
           topPlayers = [p];
-        } else if (c === maxVotes) {
+        } else if (c === maxVotes && c > 0) {
           topPlayers.push(p);
         }
       });
+
+      // If everyone voted for the immune player (all eligible players have 0 votes), vote ends with NO elimination!
+      if (topPlayers.length === 0) {
+        state.revoteRound = false;
+        state.revoteCandidates = [];
+        state.lastRoundSummary = {
+          whiteRound: true,
+          immuneSaved: true,
+          tieRevote: false,
+          counts,
+          eliminatedList: [],
+          wasMillionaire: false,
+          publicPenaltyNotice
+        };
+        list.forEach(p => { p.immune = false; });
+        state.screen = 'round_results';
+        render();
+        return;
+      }
 
       // Power: lowest_vote_out — if Millionaire got highest votes (or tied at top), Millionaire survives and the player with fewest votes is eliminated instead; otherwise normal highest-vote elimination applies
       if (!state.revoteRound && effectivePower && effectivePower.id === 'lowest_vote_out' && topPlayers.some(p => p.id === mil.id)) {
@@ -2604,6 +2622,9 @@
             ${sum.tieRevote ? `
               <h2 class="text-2xl sm:text-3xl font-black text-amber-300">تعادل في الأصوات — إعادة!</h2>
               <p class="text-sm text-emerald-100">تساوى في الأصوات: <strong>${sum.tiedPlayers.map(p => p.name).join(' و ')}</strong>. ستُعاد عملية التصويت الآن؛ وإذا تكرر التعادل سيخرجون جميعاً!</p>
+            ` : sum.immuneSaved ? `
+              <h2 class="text-2xl font-black text-emerald-300">انتهى التصويت — لا يوجد إقصاء!</h2>
+              <p class="text-sm text-emerald-100">اللاعب الحاصل على أعلى الأصوات محصّن ببطاقة الحصانة، لذلك لم يُقصَ أحد في هذه الجولة!</p>
             ` : sum.whiteRound ? `
               <h2 class="text-2xl font-black text-blue-300">جولة بيضاء — أُلغي الإقصاء!</h2>
               <p class="text-sm text-emerald-100">تفعّلت بطاقة قوة سرية ألغت نتيجة التصويت بالكامل. الجميع باقٍ في القصر!</p>
