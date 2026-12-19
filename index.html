@@ -1355,8 +1355,8 @@
       { id: 'reveal_name_len', tier: 'صعب', title: 'كشف عدد حروف الاسم', desc: 'تُكشف للجميع في النتائج عدد حروف اسم المليونير (بدون مسافات)!' },
       // متوسط — عقوبات متوسطة (3)
       { id: 'extra_two', tier: 'متوسط', title: '51: الأصوات العكسية', desc: 'يُضاف صوتان تلقائيان ضدك في صندوق التصويت لهذا العشاء!' },
+      { id: 'double_votes_on_mil', tier: 'متوسط', title: 'تضاعف الأصوات ضدك', desc: 'أي لاعب يصوّت ضدك في هذا العشاء يُحسب صوته بصوتين (×2) تلقائياً!' },
       { id: 'three_suspects', tier: 'متوسط', title: '57: المشتبه بهم الثلاثة', desc: 'تُعلن اللعبة قائمة من 3 لاعبين (أنت أحدهم بالتأكيد) في نتائج الجولة!' },
-      { id: 'expose_failed_agenda', tier: 'متوسط', title: '56: كشف المهمة الفاشلة', desc: 'يُعرض نص المهمة السرية التي فشلت فيها علناً أمام الجميع دون ذكر اسمك!' },
       // سهل — عقوبات خفيفة وعادية (3)
       { id: 'dead_vote', tier: 'سهل', title: '53: صوت غير محسوب', desc: 'تُدلي بصوتك بشكل طبيعي حتى لا تنكشف، لكن اللعبة تلغيه عند فرز الأصوات.' },
       { id: 'lose_tie_instant', tier: 'سهل', title: 'خسارة التعادل فوراً', desc: 'إذا تعادلت في الأصوات مع أي لاعب في هذا العشاء، تُقصى فوراً دون إعادة!' },
@@ -1946,7 +1946,7 @@
       challengeWinners: [],
       challengeHistory: [], // { round, title, winners: [ids], losers: [ids] }
       trophyWinnerId: null,
-      trophyOutcome: null, // 'inspect' | 'suspect_check' | 'team_clue' | 'special_card' | 'mission_type' | 'animal_diet' | 'three_boxes' | 'name_symbol' | 'power_and_penalty'
+      trophyOutcome: null, // 'inspect' | 'suspect_check' | 'team_clue' | 'special_card' | 'mission_type' | 'animal_diet' | 'three_boxes' | 'name_symbol' | 'reveal_mission'
       lastTrophyOutcome: null,
       usedTrophyOutcomes: [],
       inspectedPlayerId: null,
@@ -2421,6 +2421,11 @@
         } else if (msg.type === 'SUBMIT_ANIMAL') {
           const p = state.players.find(x => x.id === msg.playerId);
           if (p && msg.animal) {
+            const alreadyTaken = state.players.some(x => x.id !== p.id && state.onlineFactsSubmitted[x.id] && x.animal === msg.animal);
+            if (alreadyTaken) {
+              this.sendTo(conn, { type: 'ANIMAL_TAKEN', animal: msg.animal });
+              return;
+            }
             p.animal = msg.animal;
             state.onlineFactsSubmitted[p.id] = true;
             this.checkAllFactsDone();
@@ -2497,7 +2502,7 @@
                   state.noPowerNextRound = false;
                   state.activePower = null;
                 } else {
-                  state.activePower = state.roundPower || pickUniquePower();
+                  state.activePower = state.roundPower || pickUniquePower(state.currentAgenda && state.currentAgenda.diff);
                   if (state.activePower.id === 'penalty_shield') state.hasPenaltyShield = true;
                 }
               } else {
@@ -2506,13 +2511,15 @@
                   state.hasPenaltyShield = false;
                   state.activePenalty = null;
                 } else {
-                  state.activePenalty = state.roundPenalty || pickUniquePenalty();
+                  state.activePenalty = state.roundPenalty || pickUniquePenalty(state.currentAgenda && state.currentAgenda.diff);
                 }
               }
             }
             state.powerTargetId = msg.powerTargetId ? Number(msg.powerTargetId) : null;
           }
-          state.votes[voter.id] = Number(msg.targetId);
+          const cleanTarget = Number(msg.targetId);
+          if (!cleanTarget || cleanTarget === voter.id || !alivePlayers().some(x => x.id === cleanTarget)) return;
+          state.votes[voter.id] = cleanTarget;
           state.onlineVotesSubmitted[voter.id] = true;
           this.checkAllVotesDone();
         } else if (msg.type === 'SUBMIT_FINAL_SWAP') {
@@ -2546,6 +2553,12 @@
         if (msg.type === 'ASSIGN_ID') {
           state.myPlayerId = msg.playerId;
           render();
+        } else if (msg.type === 'ANIMAL_TAKEN') {
+          const meNow = state.players.find(p => p.id === state.myPlayerId);
+          if (meNow && meNow.animal === msg.animal) meNow.animal = '';
+          state.onlineFactsSubmitted[state.myPlayerId] = false;
+          showToast('هذا الحيوان اختاره لاعب آخر قبل لحظة — اختر غيره!');
+          render();
         } else if (msg.type === 'REJECT') {
           showToast(msg.reason || 'تعذّر دخول الغرفة');
           this.destroy();
@@ -2560,7 +2573,14 @@
           state.round = s.round;
           state.roomCode = s.roomCode;
           state.onlineStep = s.onlineStep;
+          const prevMyDraftAnimal = (!state.onlineFactsSubmitted[state.myPlayerId])
+            ? ((state.players.find(p => p.id === state.myPlayerId) || {}).animal || '')
+            : '';
           state.players = s.players;
+          if (prevMyDraftAnimal && !(s.onlineFactsSubmitted || {})[state.myPlayerId]) {
+            const meNew = state.players.find(p => p.id === state.myPlayerId);
+            if (meNew && !meNew.animal) meNew.animal = prevMyDraftAnimal;
+          }
           state.onlineFactsSubmitted = s.onlineFactsSubmitted || {};
           state.onlineBagsAcked = s.onlineBagsAcked || {};
           state.onlineVotesSubmitted = s.onlineVotesSubmitted || {};
@@ -2614,6 +2634,10 @@
           }
           if ((state.screen === 'pre_challenge_discussion' || state.screen === 'discussion') && document.getElementById('onlineDiscTimer')) {
             document.getElementById('onlineDiscTimer').textContent = formatTime(state.timerSeconds);
+            return;
+          }
+          if (state.screen === 'challenge' && document.getElementById('onlineChallengeTimer')) {
+            document.getElementById('onlineChallengeTimer').textContent = formatTime(state.timerSeconds);
             return;
           }
           render();
@@ -3161,7 +3185,7 @@
       if (!blockedThisRound.includes('animal_diet')) allEligible.push('animal_diet');
       allEligible.push('three_boxes');
       if (!blockedThisRound.includes('name_symbol')) allEligible.push('name_symbol');
-      allEligible.push('power_and_penalty');
+      allEligible.push('reveal_mission');
 
       let pool = allEligible.filter(o => !state.usedTrophyOutcomes.includes(o));
       // Only if EVERY single prize was already used in a very long game, reset (keep special_card single-use)
@@ -3226,8 +3250,8 @@
         state.threeBoxesOptions = shuffle(['box_inspect', 'box_innocent', 'box_empty']);
         state.threeBoxesPickedIdx = null;
         state.threeBoxesInnocentId = null;
-      } else if (pick === 'power_and_penalty') {
-        state.trophyOutcome = 'power_and_penalty';
+      } else if (pick === 'reveal_mission') {
+        state.trophyOutcome = 'reveal_mission';
       } else {
         state.trophyOutcome = 'suspect_check';
       }
@@ -3272,8 +3296,8 @@
         state.threeBoxesOptions = shuffle(['box_inspect', 'box_innocent', 'box_empty']);
         state.threeBoxesPickedIdx = null;
         state.threeBoxesInnocentId = null;
-      } else if (choice === 'power_and_penalty') {
-        state.trophyOutcome = 'power_and_penalty';
+      } else if (choice === 'reveal_mission') {
+        state.trophyOutcome = 'reveal_mission';
       }
       state.lastTrophyOutcome = state.trophyOutcome;
     }
@@ -3632,22 +3656,14 @@
             </div>
           `;
         }
-      } else if (state.trophyOutcome === 'power_and_penalty') {
+      } else if (state.trophyOutcome === 'reveal_mission') {
         bodyHtml = `
           <div class="p-5 rounded-2xl bg-black/45 border-2 border-amber-400/60 space-y-3 text-center">
-            <span class="px-3 py-1 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-300 text-xs font-bold">بطاقتا المليونير لهذه الجولة</span>
-            <p class="text-xs text-emerald-100/85">تظهر لك القوة والعقوبة المحتملتان بدون معرفة هل المليونير نفّذ مهمته أو لا!</p>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-right">
-              <div class="p-3.5 rounded-xl bg-sky-950/60 border border-sky-400/40 space-y-1">
-                <div class="text-[11px] font-black text-sky-300">القوة عند النجاح:</div>
-                <div class="text-sm font-black text-white">${state.roundPower ? state.roundPower.title : ''}</div>
-                <div class="text-xs text-sky-100/80">${state.roundPower ? state.roundPower.desc : ''}</div>
-              </div>
-              <div class="p-3.5 rounded-xl bg-rose-950/60 border border-rose-400/40 space-y-1">
-                <div class="text-[11px] font-black text-rose-300">العقوبة عند الفشل:</div>
-                <div class="text-sm font-black text-white">${state.roundPenalty ? state.roundPenalty.title : ''}</div>
-                <div class="text-xs text-rose-100/80">${state.roundPenalty ? state.roundPenalty.desc : ''}</div>
-              </div>
+            <span class="px-3 py-1 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-300 text-xs font-bold">مهمة المليونير السرية</span>
+            <p class="text-xs text-emerald-100/85">هذه هي المهمة التي يحاول المليونير تنفيذها في هذه الجولة:</p>
+            <div class="p-4 rounded-xl bg-emerald-950/70 border border-amber-400/40 space-y-1.5 text-center">
+              <div class="text-base sm:text-lg font-black text-amber-300">${state.currentAgenda ? state.currentAgenda.title : ''}</div>
+              <div class="text-sm font-bold text-white leading-relaxed">${state.currentAgenda ? state.currentAgenda.desc : ''}</div>
             </div>
           </div>
         `;
@@ -3673,7 +3689,7 @@
           { id: 'animal_diet', label: 'طبيعة رمزية حيوان المليونير' },
           { id: 'name_symbol', label: 'تلميح اسم المليونير' },
           { id: 'three_boxes', label: 'تخيير الصناديق الثلاثة' },
-          { id: 'power_and_penalty', label: 'كشف القوة والعقوبة' }
+          { id: 'reveal_mission', label: 'كشف مهمة المليونير' }
         ];
         bodyHtml = `
           <div class="space-y-3 text-center">
@@ -4024,7 +4040,7 @@
               state.activePower = null;
               showToast('تم حظر بطاقة القوة في هذه الجولة بسبب عقوبة سابقة!');
             } else {
-              state.activePower = state.roundPower || pickUniquePower();
+              state.activePower = state.roundPower || pickUniquePower(state.currentAgenda && state.currentAgenda.diff);
               if (state.activePower.id === 'penalty_shield') state.hasPenaltyShield = true;
             }
             renderVoting();
@@ -4042,7 +4058,7 @@
               state.activePenalty = null;
               showToast('تم تفعيل درع النجاة من العقوبة وألغيت العقوبة!');
             } else {
-              state.activePenalty = state.roundPenalty || pickUniquePenalty();
+              state.activePenalty = state.roundPenalty || pickUniquePenalty(state.currentAgenda && state.currentAgenda.diff);
             }
             renderVoting();
           });
@@ -4131,6 +4147,9 @@
         } else if (state.guestDoubleVotePlayerId && voter.id === state.guestDoubleVotePlayerId && !state.revoteRound) {
           weight = 2;
         }
+        if (voter.id !== mil.id && !state.revoteRound && effPen && effPen.id === 'double_votes_on_mil' && targetId === mil.id) {
+          weight *= 2;
+        }
 
         if (targetId === mil.id) {
           votersAgainstMil.push(voter.name);
@@ -4201,8 +4220,6 @@
             : `المليونير الحالي فاز بالتحديات ${winsCount} ${winsCount === 1 ? 'مرة' : winsCount === 2 ? 'مرتين' : 'مرات'} (من أصل ${totalCh})!`;
         } else if (effPen.id === 'exposed_fact') {
           publicPenaltyNotice = null;
-        } else if (effPen.id === 'expose_failed_agenda') {
-          publicPenaltyNotice = `كشف المهمة الفاشلة (بعد التصويت): المهمة السرية التي فشل فيها المليونير هي «${state.currentAgenda.title} — ${state.currentAgenda.desc}»`;
         } else if (effPen.id === 'three_suspects') {
           const others = shuffle(list.filter(p => p.id !== mil.id)).slice(0, 2);
           const suspects = shuffle([mil, ...others]).map(p => p.name).join('، ');
@@ -4403,9 +4420,20 @@
               <h2 class="text-2xl font-black text-blue-300">جولة بيضاء — أُلغي الإقصاء!</h2>
               <p class="text-sm text-emerald-100">تفعّلت بطاقة قوة سرية ألغت نتيجة التصويت بالكامل. الجميع باقٍ في القصر!</p>
             ` : `
-              <h2 class="text-2xl sm:text-3xl font-black text-white">تم إقصاء: <span class="text-rose-400">${elimNames}</span></h2>
-              <div class="inline-block px-4 py-1.5 rounded-xl font-black text-sm ${sum.wasMillionaire ? 'bg-amber-400 text-emerald-950' : 'bg-emerald-900 text-emerald-200 border border-emerald-500/30'}">
-                ${sum.wasMillionaire ? 'المليونير السري كان من ضمن المقصيين!' : 'لم يكن المليونير بينهم (ما زال بينكم!)'}
+              <div class="space-y-2.5">
+                ${(sum.eliminatedList || []).map(p => {
+                  const isMilOut = p.role === 'millionaire';
+                  return `
+                    <div class="space-y-1.5">
+                      <h2 class="text-2xl sm:text-3xl font-black text-white">
+                        تم إقصاء <span class="text-rose-400">${p.name}</span> ${isMilOut ? 'وهو <span class="text-amber-300">المليونير</span>!' : 'وهو <span class="text-emerald-300">ضيف عادي</span>'}
+                      </h2>
+                    </div>
+                  `;
+                }).join('')}
+                <div class="inline-block px-4 py-1.5 rounded-xl font-black text-sm ${sum.wasMillionaire ? 'bg-amber-400 text-emerald-950' : 'bg-emerald-900 text-emerald-200 border border-emerald-500/30'}">
+                  ${sum.wasMillionaire ? 'انكشف المليونير السري!' : 'المليونير ما زال بينكم!'}
+                </div>
               </div>
             `}
           </div>
@@ -4904,21 +4932,29 @@
             </div>
             <p class="text-xs text-emerald-200/85">قد تكشف غرفة الجوائز طبيعة حيوان المليونير (مفترس أم أليف / مسالم).</p>
             <div class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5">
-              ${ANIMAL_MASKS.map(m => {
-                const isSel = selectedAnimal === m.id;
-                const img = ANIMAL_IMAGES[m.id] || '';
-                return `
-                  <button type="button" data-animal-id="${m.id}" class="btn-online-animal p-1.5 rounded-2xl border-2 text-center transition space-y-1.5 overflow-hidden ${
-                    isSel
-                      ? 'bg-amber-400 text-emerald-950 border-amber-200 scale-[1.03] shadow-lg shadow-amber-500/30'
-                      : 'bg-emerald-950/80 hover:bg-emerald-900 border-amber-500/25 hover:border-amber-400/60 text-white'
-                  }">
-                    ${img ? `<img src="${img}" alt="${m.name}" class="w-full aspect-square object-contain rounded-xl bg-[#050505] p-1" />` : `<div class="text-3xl py-4 leading-none">${m.emoji}</div>`}
-                    <div class="text-xs font-black leading-tight">${m.name}</div>
-                    <div class="text-[10px] font-bold pb-0.5 ${isSel ? 'text-emerald-900' : 'text-amber-300/85'}">${m.diet}</div>
-                  </button>
-                `;
-              }).join('')}
+              ${(() => {
+                const onlineTakenIds = state.players
+                  .filter(x => (!me || x.id !== me.id) && state.onlineFactsSubmitted[x.id] && x.animal)
+                  .map(x => x.animal);
+                return ANIMAL_MASKS.map(m => {
+                  const isTaken = onlineTakenIds.includes(m.id);
+                  const isSel = selectedAnimal === m.id && !isTaken;
+                  const img = ANIMAL_IMAGES[m.id] || '';
+                  return `
+                    <button type="button" data-animal-id="${m.id}" ${isTaken ? 'disabled' : ''} class="btn-online-animal p-1.5 rounded-2xl border-2 text-center transition space-y-1.5 overflow-hidden ${
+                      isSel
+                        ? 'bg-amber-400 text-emerald-950 border-amber-200 scale-[1.03] shadow-lg shadow-amber-500/30'
+                        : isTaken
+                          ? 'bg-black/50 border-white/10 text-white/35 opacity-55 cursor-not-allowed grayscale'
+                          : 'bg-emerald-950/80 hover:bg-emerald-900 border-amber-500/25 hover:border-amber-400/60 text-white'
+                    }">
+                      ${img ? `<img src="${img}" alt="${m.name}" class="w-full aspect-square object-contain rounded-xl bg-[#050505] p-1" />` : `<div class="text-3xl py-4 leading-none">${m.emoji}</div>`}
+                      <div class="text-xs font-black leading-tight">${m.name}</div>
+                      <div class="text-[10px] font-bold pb-0.5 ${isSel ? 'text-emerald-900' : 'text-amber-300/85'}">${isTaken ? 'محجوز' : m.diet}</div>
+                    </button>
+                  `;
+                }).join('');
+              })()}
             </div>
             <button id="btnOnlineSaveAnimal" type="button" class="w-full py-3 rounded-xl btn-gold text-sm mt-2">
               تأكيد الرمزية ✓
@@ -4935,7 +4971,12 @@
         });
         document.getElementById('btnOnlineAutoAnimal').addEventListener('click', () => {
           Sound.click();
-          if (me) me.animal = ANIMAL_MASKS[Math.floor(Math.random() * ANIMAL_MASKS.length)].id;
+          if (me) {
+            const takenOnline = state.players.filter(x => x.id !== me.id && state.onlineFactsSubmitted[x.id] && x.animal).map(x => x.animal);
+            const freeOnline = ANIMAL_MASKS.filter(m => !takenOnline.includes(m.id));
+            const poolOnline = freeOnline.length > 0 ? freeOnline : ANIMAL_MASKS;
+            me.animal = poolOnline[Math.floor(Math.random() * poolOnline.length)].id;
+          }
           renderOnlineStage();
         });
         document.getElementById('btnOnlineSaveAnimal').addEventListener('click', () => {
@@ -5135,7 +5176,7 @@
                   <span class="text-xs font-bold text-amber-300">الجولة ${state.round} • تحدي غرفة الجوائز</span>
                   <h2 class="text-2xl font-black text-white">${ch ? ch.title : ''}</h2>
                 </div>
-                <div class="px-3 py-1.5 rounded-xl bg-black/40 border border-amber-400/40 font-mono text-xl font-black gold-text">
+                <div id="onlineChallengeTimer" class="px-3 py-1.5 rounded-xl bg-black/40 border border-amber-400/40 font-mono text-xl font-black gold-text">
                   ${formatTime(state.timerSeconds)}
                 </div>
               </div>
@@ -5321,22 +5362,14 @@
               </div>
             `;
           }
-        } else if (state.trophyOutcome === 'power_and_penalty') {
+        } else if (state.trophyOutcome === 'reveal_mission') {
           bodyHtml = `
             <div class="p-5 rounded-2xl bg-black/45 border-2 border-amber-400/60 space-y-3 text-center">
-              <span class="px-3 py-1 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-300 text-xs font-bold">بطاقتا المليونير لهذه الجولة</span>
-              <p class="text-xs text-emerald-100/85">تظهر لك القوة والعقوبة المحتملتان بدون معرفة هل المليونير نفّذ مهمته أو لا!</p>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-right">
-                <div class="p-3.5 rounded-xl bg-sky-950/60 border border-sky-400/40 space-y-1">
-                  <div class="text-[11px] font-black text-sky-300">القوة عند النجاح:</div>
-                  <div class="text-sm font-black text-white">${state.roundPower ? state.roundPower.title : ''}</div>
-                  <div class="text-xs text-sky-100/80">${state.roundPower ? state.roundPower.desc : ''}</div>
-                </div>
-                <div class="p-3.5 rounded-xl bg-rose-950/60 border border-rose-400/40 space-y-1">
-                  <div class="text-[11px] font-black text-rose-300">العقوبة عند الفشل:</div>
-                  <div class="text-sm font-black text-white">${state.roundPenalty ? state.roundPenalty.title : ''}</div>
-                  <div class="text-xs text-rose-100/80">${state.roundPenalty ? state.roundPenalty.desc : ''}</div>
-                </div>
+              <span class="px-3 py-1 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-300 text-xs font-bold">مهمة المليونير السرية</span>
+              <p class="text-xs text-emerald-100/85">هذه هي المهمة التي يحاول المليونير تنفيذها في هذه الجولة:</p>
+              <div class="p-4 rounded-xl bg-emerald-950/70 border border-amber-400/40 space-y-1.5 text-center">
+                <div class="text-base sm:text-lg font-black text-amber-300">${state.currentAgenda ? state.currentAgenda.title : ''}</div>
+                <div class="text-sm font-bold text-white leading-relaxed">${state.currentAgenda ? state.currentAgenda.desc : ''}</div>
               </div>
             </div>
           `;
@@ -5358,7 +5391,7 @@
             { id: 'animal_diet', label: 'طبيعة رمزية حيوان المليونير' },
             { id: 'name_symbol', label: 'تلميح اسم المليونير' },
             { id: 'three_boxes', label: 'تخيير الصناديق الثلاثة' },
-            { id: 'power_and_penalty', label: 'كشف القوة والعقوبة' }
+            { id: 'reveal_mission', label: 'كشف مهمة المليونير' }
           ];
           bodyHtml = `
             <div class="space-y-3 text-center">
@@ -5675,6 +5708,10 @@
           }
           if (isMil && state.agendaSuccess === null) {
             showToast('حدد أولاً هل نجحت في مهمتك السرية أم فشلت!');
+            return;
+          }
+          if (isMil && state.agendaSuccess === true && state.roundPower && state.roundPower.needsTarget && !state.powerTargetId) {
+            showToast('اختر اللاعب المستهدف بهذه القوة أولاً!');
             return;
           }
           Sound.reveal();
