@@ -2200,34 +2200,71 @@
 
 
     // =========================================================================
-    // Online Private Room Engine (WebRTC PeerJS — Zero Backend Required)
+    // Online Private Room Engine (Firebase Realtime Database — Live Sync)
     // =========================================================================
     const MP = {
-      peer: null,
-      conns: {}, // peerId -> DataConnection (for host)
-      hostConn: null, // DataConnection (for guest)
-      prefix: 'mds-stag-room-',
+      dbUrl: 'https://millionaire-2b167-default-rtdb.europe-west1.firebasedatabase.app',
+      clientId: null,
+      hostStream: null,
+      guestStream: null,
+      replyStream: null,
+      pollTimer: null,
+      seenActionIds: new Set(),
+      conns: {},
       genCode() {
         const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
         let out = '';
         for (let i = 0; i < 5; i++) out += chars[Math.floor(Math.random() * chars.length)];
         return out;
       },
+      genClientId() {
+        return 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+      },
+      roomBase(code) {
+        return `${this.dbUrl}/rooms/${code}`;
+      },
       destroy() {
         try {
-          if (this.hostConn) { this.hostConn.close(); this.hostConn = null; }
-          Object.values(this.conns).forEach(c => { try { c.close(); } catch (e) {} });
+          if (this.hostStream) { this.hostStream.close(); this.hostStream = null; }
+          if (this.guestStream) { this.guestStream.close(); this.guestStream = null; }
+          if (this.replyStream) { this.replyStream.close(); this.replyStream = null; }
+          if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
+          this.seenActionIds = new Set();
           this.conns = {};
-          if (this.peer) { this.peer.destroy(); this.peer = null; }
         } catch (e) {}
       },
-      createRoom(hostName) {
+      async fbPut(path, data) {
+        const res = await fetch(`${this.dbUrl}/${path}.json`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data)
+        });
+        if (!res.ok) throw new Error('Firebase PUT ' + res.status);
+        return res.json();
+      },
+      async fbPost(path, data) {
+        const res = await fetch(`${this.dbUrl}/${path}.json`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data)
+        });
+        if (!res.ok) throw new Error('Firebase POST ' + res.status);
+        return res.json();
+      },
+      async fbGet(path) {
+        const res = await fetch(`${this.dbUrl}/${path}.json`);
+        if (!res.ok) throw new Error('Firebase GET ' + res.status);
+        return res.json();
+      },
+      async fbDelete(path) {
+        try {
+          await fetch(`${this.dbUrl}/${path}.json`, { method: 'DELETE' });
+        } catch (e) {}
+      },
+      async createRoom(hostName) {
         this.destroy();
-        if (typeof Peer === 'undefined') {
-          showToast('تعذّر تحميل مكتبة الغرف الخاصة، تأكد من اتصال الإنترنت.');
-          return;
-        }
         const code = this.genCode();
+        this.clientId = 'HOST';
         state.playMode = 'online_host';
         state.roomCode = code;
         state.myName = (hostName || 'المضيف').trim() || 'المضيف';
@@ -2235,93 +2272,157 @@
         state.nextPlayerId = 2;
         state.players = [{ id: 1, name: state.myName, alive: true, role: 'guest', immune: false, facts: null, peerId: 'HOST' }];
         state.onlineStep = 'lobby';
-        state.connStatus = 'جاري إنشاء الغرفة...';
+        state.connStatus = 'جاري إنشاء الغرفة على Firebase...';
         render();
 
-        const peer = new Peer(this.prefix + code);
-        this.peer = peer;
-
-        peer.on('open', () => {
-          state.connStatus = 'الغرفة جاهزة — أرسل الرقم لأصدقائك!';
+        try {
+          await this.fbPut(`rooms/${code}`, {
+            createdAt: Date.now(),
+            snapshot: this.buildPublicSnapshot(),
+            actions: null,
+            replies: null
+          });
+          state.connStatus = 'الغرفة جاهزة (Firebase متصل ✓) — أرسل الرقم لأصدقائك!';
           render();
-        });
-
-        peer.on('connection', (conn) => {
-          conn.on('open', () => {
-            this.conns[conn.peer] = conn;
-            this.sendTo(conn, { type: 'WELCOME_REQ' });
-          });
-          conn.on('data', (msg) => this.handleHostMessage(conn, msg));
-          conn.on('close', () => {
-            delete this.conns[conn.peer];
-            if (state.screen === 'setup' && state.onlineStep === 'lobby') {
-              state.players = state.players.filter(p => p.peerId !== conn.peer);
-              this.broadcastState();
-              render();
-            }
-          });
-        });
-
-        peer.on('error', (err) => {
-          if (err && err.type === 'unavailable-id') {
-            this.createRoom(state.myName);
-          } else {
-            state.connStatus = 'حدث خطأ في الاتصال: ' + (err.type || 'شبكة');
-            render();
-          }
-        });
-      },
-      joinRoom(codeInput, guestName) {
-        this.destroy();
-        if (typeof Peer === 'undefined') {
-          showToast('تعذّر تحميل مكتبة الغرف الخاصة، تأكد من اتصال الإنترنت.');
-          return;
+          this.listenHostActions(code);
+        } catch (e) {
+          state.connStatus = 'تعذّر الاتصال بـ Firebase — تأكد من الإنترنت أو صلاحيات قاعدة البيانات (test mode).';
+          showToast('تعذّر إنشاء الغرفة على Firebase');
+          render();
         }
+      },
+      listenHostActions(code) {
+        const processActions = (obj) => {
+          if (!obj || typeof obj !== 'object') return;
+          Object.entries(obj).forEach(([key, payload]) => {
+            if (this.seenActionIds.has(key) || !payload || typeof payload !== 'object') return;
+            this.seenActionIds.add(key);
+            const peerId = payload._peerId || 'unknown';
+            const fakeConn = { peer: peerId, open: true };
+            this.handleHostMessage(fakeConn, payload);
+            this.fbDelete(`rooms/${code}/actions/${key}`);
+          });
+        };
+
+        try {
+          const es = new EventSource(`${this.dbUrl}/rooms/${code}/actions.json`);
+          this.hostStream = es;
+          es.addEventListener('put', (ev) => {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (!msg || msg.data == null) return;
+              if (msg.path === '/') {
+                processActions(msg.data);
+              } else {
+                const key = msg.path.replace(/^\//, '').split('/')[0];
+                if (key) processActions({ [key]: msg.data });
+              }
+            } catch (e) {}
+          });
+          es.addEventListener('patch', (ev) => {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg && msg.data) processActions(msg.data);
+            } catch (e) {}
+          });
+        } catch (e) {}
+
+        // Lightweight safety poll in case mobile browser suspends SSE
+        this.pollTimer = setInterval(async () => {
+          if (state.playMode !== 'online_host' || state.roomCode !== code) return;
+          try {
+            const data = await this.fbGet(`rooms/${code}/actions`);
+            if (data) processActions(data);
+          } catch (e) {}
+        }, 2500);
+      },
+      async joinRoom(codeInput, guestName) {
+        this.destroy();
         const cleanCode = (codeInput || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
         if (cleanCode.length < 4) {
           showToast('أدخل رقم الغرفة الصحيح!');
           return;
         }
+        this.clientId = this.genClientId();
         state.playMode = 'online_guest';
         state.roomCode = cleanCode;
         state.myName = (guestName || 'لاعب').trim() || 'لاعب';
         state.connStatus = 'جاري الاتصال بالغرفة...';
         render();
 
-        const peer = new Peer();
-        this.peer = peer;
-
-        peer.on('open', () => {
-          const conn = peer.connect(this.prefix + cleanCode, { reliable: true });
-          this.hostConn = conn;
-          conn.on('open', () => {
-            state.connStatus = 'متصل بالغرفة! بانتظار المضيف...';
-            this.sendToHost({ type: 'JOIN', name: state.myName });
+        try {
+          const snap = await this.fbGet(`rooms/${cleanCode}/snapshot`);
+          if (!snap) {
+            state.connStatus = 'لم يتم العثور على غرفة بهذا الرقم!';
+            showToast('تأكد من رقم الغرفة وحاول مرة ثانية');
             render();
-          });
-          conn.on('data', (msg) => this.handleGuestMessage(msg));
-          conn.on('close', () => {
-            state.connStatus = 'انقطع الاتصال مع صاحب الغرفة.';
-            showToast('انقطع الاتصال بالغرفة!');
-            render();
-          });
-          conn.on('error', () => {
-            state.connStatus = 'تعذّر الوصول للغرفة، تأكد من الرقم.';
-            render();
-          });
-        });
-
-        peer.on('error', () => {
-          state.connStatus = 'لم يتم العثور على غرفة بهذا الرقم!';
-          showToast('تأكد من رقم الغرفة وحاول مرة ثانية');
+            return;
+          }
+          state.connStatus = 'متصل بالغرفة (Firebase ✓)! بانتظار المضيف...';
+          this.handleGuestMessage({ type: 'SYNC', state: snap });
+          this.listenGuestSync(cleanCode);
+          await this.sendToHost({ type: 'JOIN', name: state.myName });
+        } catch (e) {
+          state.connStatus = 'تعذّر الوصول للغرفة، تأكد من الرقم والإنترنت.';
+          showToast('تعذّر الاتصال بـ Firebase');
           render();
-        });
+        }
+      },
+      listenGuestSync(code) {
+        // 1. Live public snapshot stream
+        try {
+          const es = new EventSource(`${this.dbUrl}/rooms/${code}/snapshot.json`);
+          this.guestStream = es;
+          es.addEventListener('put', (ev) => {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg && msg.path === '/' && msg.data) {
+                this.handleGuestMessage({ type: 'SYNC', state: msg.data });
+              }
+            } catch (e) {}
+          });
+        } catch (e) {}
+
+        // 2. Targeted replies stream (ASSIGN_ID / REJECT / ANIMAL_TAKEN)
+        try {
+          const rs = new EventSource(`${this.dbUrl}/rooms/${code}/replies/${this.clientId}.json`);
+          this.replyStream = rs;
+          rs.addEventListener('put', (ev) => {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg && msg.data && msg.data.type) {
+                this.handleGuestMessage(msg.data);
+                this.fbDelete(`rooms/${code}/replies/${this.clientId}`);
+              }
+            } catch (e) {}
+          });
+        } catch (e) {}
+
+        // 3. Fallback polling for mobile browsers that pause SSE
+        this.pollTimer = setInterval(async () => {
+          if (state.playMode !== 'online_guest' || state.roomCode !== code) return;
+          try {
+            const snap = await this.fbGet(`rooms/${code}/snapshot`);
+            if (snap) this.handleGuestMessage({ type: 'SYNC', state: snap });
+            const rep = await this.fbGet(`rooms/${code}/replies/${this.clientId}`);
+            if (rep && rep.type) {
+              this.handleGuestMessage(rep);
+              this.fbDelete(`rooms/${code}/replies/${this.clientId}`);
+            }
+          } catch (e) {}
+        }, 2000);
       },
       sendTo(conn, payload) {
-        try { if (conn && conn.open) conn.send(payload); } catch (e) {}
+        if (!conn || !conn.peer || conn.peer === 'HOST' || !state.roomCode) return;
+        this.fbPut(`rooms/${state.roomCode}/replies/${conn.peer}`, payload).catch(() => {});
       },
       sendToHost(payload) {
-        this.sendTo(this.hostConn, payload);
+        if (!state.roomCode) return;
+        return this.fbPost(`rooms/${state.roomCode}/actions`, {
+          ...payload,
+          _peerId: this.clientId || 'guest',
+          _ts: Date.now()
+        }).catch(() => {});
       },
       buildPublicSnapshot() {
         return {
@@ -2384,11 +2485,9 @@
         };
       },
       broadcastState() {
-        if (state.playMode !== 'online_host') return;
+        if (state.playMode !== 'online_host' || !state.roomCode) return;
         const snap = this.buildPublicSnapshot();
-        Object.values(this.conns).forEach(conn => {
-          this.sendTo(conn, { type: 'SYNC', state: snap });
-        });
+        this.fbPut(`rooms/${state.roomCode}/snapshot`, snap).catch(() => {});
       },
       handleHostMessage(conn, msg) {
         if (!msg || typeof msg !== 'object') return;
